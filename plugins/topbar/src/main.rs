@@ -13,7 +13,7 @@ use std::{
     thread,
     sync::Mutex,
     collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering::Relaxed},
 };
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
@@ -66,7 +66,7 @@ fn dock_gap() -> i32 {
 }
 /// Screen x and width of the bar: the whole screen, or the dock in the middle.
 unsafe fn bar_x_w() -> (i32, i32) {
-    let cx = GetSystemMetrics(SM_CXSCREEN);
+    let cx = screen().0;
     if style() == Style::Dock {
         let w = (cx * 3 / 5).max(sc(720)).min(cx);
         ((cx - w) / 2, w)
@@ -247,7 +247,7 @@ fn bar_h() -> i32 {
 }
 /// Screen y of the bar's top edge when it is in place (bottom of the primary monitor, or its top in the tiling style).
 unsafe fn bar_top() -> i32 {
-    if at_top() { 0 } else { GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap() }
+    if at_top() { 0 } else { screen().1 - bar_h() - dock_gap() }
 }
 
 // ---------- taskbar / appbar ----------
@@ -470,7 +470,7 @@ unsafe fn fly_toggle() {
     FHOT.set(-1);
     TF_MENU.set((0, 0, false));
     KillTimer(w, 2);
-    let scr = GetSystemMetrics(SM_CXSCREEN);
+    let scr = screen().0;
     let (bx, bw) = bar_x_w();
     let cx = bx + layout(bw).apps.0 + sc(12); // above the chevron
     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
@@ -772,7 +772,7 @@ unsafe fn show_tip(s: String, cx: i32) {
     let (w, h) = (r.right + sc(16), r.bottom + sc(10));
     TIP.set(s);
     SetWindowRgn(tw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(8), rr(8)), 1);
-    let x = (cx - w / 2).clamp(sc(4), GetSystemMetrics(SM_CXSCREEN) - w - sc(4));
+    let x = (cx - w / 2).clamp(sc(4), screen().0 - w - sc(4));
     SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(tw, null(), 1);
 }
@@ -793,11 +793,11 @@ unsafe fn alt_tab(back: bool) {
             return SWITCHING.store(false, Relaxed);
         }
         SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
-        let scr = GetSystemMetrics(SM_CXSCREEN);
+        let scr = screen().0;
         let w = (n as i32 * sc(SW_CELL)).min(scr - sc(80)) + 2 * sc(SW_PAD);
         let h = sc(SW_PAD) + sc(SW_CELL) + sc(SW_TITLE) + sc(SW_PAD) / 2;
         SetWindowRgn(sw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
-        SetWindowPos(sw, HWND_TOPMOST, (scr - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(sw, HWND_TOPMOST, (scr - w) / 2, (screen().1 - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
         SW.with_borrow_mut(|(v, i)| *i = if back { (*i + v.len() - 1) % v.len() } else { (*i + 1) % v.len() });
     }
@@ -942,9 +942,83 @@ unsafe fn hide_taskbar_if_shown() {
     }
 }
 
+// The screen size the bar is laid out for. A monitor switched off at its button (HDMI / DisplayPort) leaves Windows
+// with no monitor: the desktop drops to a small stand-in mode and back when the monitor returns. Laid out for that mode,
+// the bar sat squeezed to the left for a second or two after the monitor came on, so it keeps the last real size instead.
+static SCR_W: AtomicI32 = AtomicI32::new(0);
+static SCR_H: AtomicI32 = AtomicI32::new(0);
+static SCR_SKIPPED: AtomicI32 = AtomicI32::new(0); // width of the stand-in mode last ignored (timer 8 waits for it to go)
+
+unsafe fn screen() -> (i32, i32) {
+    match (SCR_W.load(Relaxed), SCR_H.load(Relaxed)) {
+        (0, _) | (_, 0) => (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)),
+        s => s,
+    }
+}
+
+/// True when a real monitor shows the desktop: an active monitor under an adapter that is part of the desktop
+/// (Windows' "Default_Monitor" stand-in does not count).
+unsafe fn monitor_attached() -> bool {
+    let mut a: DISPLAY_DEVICEW = zeroed();
+    a.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+    let mut i = 0;
+    while EnumDisplayDevicesW(null(), i, &mut a, 0) != 0 {
+        i += 1;
+        if a.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0 {
+            continue;
+        }
+        let mut m: DISPLAY_DEVICEW = zeroed();
+        m.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        let mut j = 0;
+        while EnumDisplayDevicesW(a.DeviceName.as_ptr(), j, &mut m, 0) != 0 {
+            j += 1;
+            let id = String::from_utf16_lossy(&m.DeviceID[..m.DeviceID.iter().position(|&c| c == 0).unwrap_or(m.DeviceID.len())]);
+            if m.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 && !id.contains("Default_Monitor") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Takes Windows' current screen size for the bar, unless no monitor is attached (then the last real size stays).
+/// The first call always takes it, and so does a remote session (its monitors are not listed the same way).
+unsafe fn take_screen() -> bool {
+    let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let mon = SCR_W.load(Relaxed) == 0 || GetSystemMetrics(SM_REMOTESESSION) != 0 || monitor_attached();
+    display_log(&format!("screen {cx}x{cy}, monitor {}, bar was {}x{}", if mon { "yes" } else { "none: kept" }, SCR_W.load(Relaxed), SCR_H.load(Relaxed)));
+    if !mon {
+        SCR_SKIPPED.store(cx, Relaxed);
+        return false;
+    }
+    SCR_W.store(cx, Relaxed);
+    SCR_H.store(cy, Relaxed);
+    true
+}
+
+/// One line per display change in %ProgramData%\WinRust\topbar-display.log (kept under 64 KB), to check the above.
+fn display_log(s: &str) {
+    use std::io::Write;
+    let Some(p) = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("topbar-display.log")) else { return };
+    let big = std::fs::metadata(&p).is_ok_and(|m| m.len() > 64 * 1024);
+    let t = unsafe {
+        let mut t: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut t);
+        format!("{}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(&p) {
+        let _ = writeln!(f, "{t} {s}");
+    }
+}
+
 /// Reserves the bottom strip of the primary monitor (maximized windows stay above it).
 unsafe fn place(hwnd: HWND) {
-    let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    if !take_screen() {
+        SetTimer(hwnd, 8, 500, None); // in case the monitor returns in a mode no WM_DISPLAYCHANGE reaches us for
+        return;
+    }
+    KillTimer(hwnd, 8);
+    let (cx, cy) = screen();
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
     ab.hWnd = hwnd;
@@ -1926,7 +2000,7 @@ unsafe fn fs_update(hwnd: HWND) {
     GetCursorPos(&mut pt);
     // desktop in front: the bar leaves 2 s after the pointer does and comes back at the bottom edge (an open flyout keeps it)
     let now = now_ms();
-    let sh = GetSystemMetrics(SM_CYSCREEN);
+    let sh = screen().1;
     let over = if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
     if fs || !(i18n::style::autohide() || desktop_now() || dock_covered()) || fly::any_open() || over {
         DESK_T.set(now);
@@ -1957,7 +2031,7 @@ unsafe fn dock_covered() -> bool {
     let mut r: RECT = zeroed();
     GetWindowRect(fg, &mut r);
     let (x, w) = bar_x_w();
-    let top = GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap();
+    let top = screen().1 - bar_h() - dock_gap();
     r.bottom > top && r.right > x && r.left < x + w
 }
 
@@ -2214,7 +2288,7 @@ unsafe fn save_bitmap(bmp: HBITMAP) -> Option<String> {
 unsafe fn clip_notice(bar: HWND) {
     let name = clip::DONE.lock().ok().and_then(|mut d| d.take()).unwrap_or_default();
     KillTimer(bar, 2);
-    show_tip(format!("Snip saved: {name}\nand copied to the clipboard"), GetSystemMetrics(SM_CXSCREEN) / 2);
+    show_tip(format!("Snip saved: {name}\nand copied to the clipboard"), screen().0 / 2);
     SetTimer(bar, 6, 2500, None);
 }
 
@@ -2225,7 +2299,7 @@ unsafe fn screenshot_notice(bar: HWND) {
         None => "Could not take a screenshot".to_string(),
     };
     KillTimer(bar, 2);
-    show_tip(msg, GetSystemMetrics(SM_CXSCREEN) / 2);
+    show_tip(msg, screen().0 / 2);
     SetTimer(bar, 6, 2500, None); // timer 6 hides the tip
 }
 
@@ -3297,6 +3371,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
+        // no monitor at the last display change: once one is back and the stand-in mode has gone, lay the bar out again
+        // (the mode change itself normally brings WM_DISPLAYCHANGE first; this covers a change the bar never heard of)
+        WM_TIMER if wp == 8 => {
+            if monitor_attached() && GetSystemMetrics(SM_CXSCREEN) != SCR_SKIPPED.load(Relaxed) {
+                place(hwnd);
+            }
+        }
         WIN_START => {
             fly::toggle(fly::Kind::Start);
             fs_update(hwnd); // a hidden bar rises with Start now, not at the next tick of the 250 ms watch
