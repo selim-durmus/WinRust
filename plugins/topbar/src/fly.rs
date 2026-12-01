@@ -85,7 +85,7 @@ pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
 // Start: apps as a grid of large icons with the name under each (like a macOS launcher), paged rather than scrolled
 const COLS: usize = 5;
-const GRID_ROWS: usize = 4;
+const GRID_ROWS: usize = 3; // a fixed height: the panel does not jump as search results come and go
 const PAGE: usize = COLS * GRID_ROWS;
 const CELL_W: i32 = 104;
 const CELL_H: i32 = 112;
@@ -605,7 +605,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Quick => (360, 252 + 44 * sliders()),
         Kind::Cal => (330, 340),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (560, GRID_TOP + CELL_H * grid_rows() as i32 + 82), // the rows, page dots and the power row
+        Kind::Start => (560, GRID_TOP + CELL_H * GRID_ROWS as i32 + 82), // the rows, page dots and the power row
         Kind::Menu => (MW, menu_rows().1),
     }
 }
@@ -704,11 +704,16 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
         Kind::Start => {
             let n = filtered().len();
             let first = SCROLL.get().min(pages(n) - 1) * PAGE;
-            let left = (w - CELL_W * COLS as i32) / 2;
-            let mut v: Vec<_> = (0..PAGE)
-                .filter(|i| first + i < n)
+            let on_page = (n - first.min(n)).min(PAGE);
+            // the pinned apps (nothing typed) sit in the middle of the panel, each row centred; search results fill from the top left
+            let centre = QUERY.with_borrow(|q| q.is_empty());
+            let rows = on_page.div_ceil(COLS) as i32;
+            let top = GRID_TOP + if centre { CELL_H * (GRID_ROWS as i32 - rows) / 2 } else { 0 };
+            let mut v: Vec<_> = (0..on_page)
                 .map(|i| {
-                    let (cl, ct) = (left + CELL_W * (i % COLS) as i32, GRID_TOP + CELL_H * (i / COLS) as i32);
+                    let in_row = if centre { (on_page - i / COLS * COLS).min(COLS) } else { COLS } as i32;
+                    let left = (w - CELL_W * in_row) / 2;
+                    let (cl, ct) = (left + CELL_W * (i % COLS) as i32, top + CELL_H * (i / COLS) as i32);
                     (r(cl + 4, ct + 4, cl + CELL_W - 4, ct + CELL_H - 4), Act::App(first + i))
                 })
                 .collect();
@@ -721,27 +726,6 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
 /// Pages of the Start grid for `n` apps (at least one, so an empty list still has a page to show).
 fn pages(n: usize) -> usize {
     n.div_ceil(PAGE).max(1)
-}
-
-/// Rows the Start grid shows: just enough for what is listed (one at least, a full page at most), so a few pinned apps
-/// make a short panel and a search grows it.
-fn grid_rows() -> usize {
-    filtered().len().div_ceil(COLS).clamp(1, GRID_ROWS)
-}
-
-/// Start: resizes the open panel to its rows (after typing, or when apps arrive), keeping the edge next to the bar in place.
-unsafe fn refit(hw: HWND) {
-    let (w, h) = (sc(size(Kind::Start).0), sc(size(Kind::Start).1));
-    let mut wr: RECT = zeroed();
-    GetWindowRect(hw, &mut wr);
-    if wr.bottom - wr.top == h {
-        return;
-    }
-    let (x, _) = FIN.get();
-    let y = pop_y(h);
-    FIN.set((x, y));
-    SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
 }
 
 /// Moves the Start selection to `s` and turns to its page.
@@ -1771,7 +1755,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             RestoreDC(dc, saved);
             let f = filtered();
             if f.is_empty() {
-                let mid = GRID_TOP + CELL_H * grid_rows() as i32 / 2;
+                let mid = GRID_TOP + CELL_H * GRID_ROWS as i32 / 2;
                 if q.is_empty() {
                     text(dc, "Nothing here yet", r(24, mid - 44, w - 24, mid - 16), pal().text, DT_CENTER);
                     SelectObject(dc, f_small);
@@ -1787,7 +1771,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             if np > 1 {
                 let (cur, d, gap) = (SCROLL.get().min(np - 1), sc(6), sc(14));
                 let x0 = sc(w / 2) - (gap * (np as i32 - 1) + d) / 2;
-                let y = sc(GRID_TOP + CELL_H * grid_rows() as i32 + 6);
+                let y = sc(GRID_TOP + CELL_H * GRID_ROWS as i32 + 6);
                 for p in 0..np {
                     let x = x0 + gap * p as i32;
                     fill(dc, RECT { left: x, top: y, right: x + d, bottom: y + d }, if p == cur { pal().text } else { mix(pal().bg, pal().dim, 0.5) }, d);
@@ -1884,12 +1868,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
-        WM_PAINT => {
-            if k == Kind::Start && hw == FH.get() {
-                refit(hw); // typing, pinning or apps found in the background can change how many rows the grid needs
-            }
-            paint(hw, k)
-        }
+        WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
