@@ -705,15 +705,11 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             let n = filtered().len();
             let first = SCROLL.get().min(pages(n) - 1) * PAGE;
             let on_page = (n - first.min(n)).min(PAGE);
-            // the pinned apps (nothing typed) sit in the middle of the panel, each row centred; search results fill from the top left
-            let centre = QUERY.with_borrow(|q| q.is_empty());
-            let rows = on_page.div_ceil(COLS) as i32;
-            let top = GRID_TOP + if centre { CELL_H * (GRID_ROWS as i32 - rows) / 2 } else { 0 };
+            // pinned apps and search results alike fill the grid from the top left, right under the search box
+            let left = (w - CELL_W * COLS as i32) / 2;
             let mut v: Vec<_> = (0..on_page)
                 .map(|i| {
-                    let in_row = if centre { (on_page - i / COLS * COLS).min(COLS) } else { COLS } as i32;
-                    let left = (w - CELL_W * in_row) / 2;
-                    let (cl, ct) = (left + CELL_W * (i % COLS) as i32, top + CELL_H * (i / COLS) as i32);
+                    let (cl, ct) = (left + CELL_W * (i % COLS) as i32, GRID_TOP + CELL_H * (i / COLS) as i32);
                     (r(cl + 4, ct + 4, cl + CELL_W - 4, ct + CELL_H - 4), Act::App(first + i))
                 })
                 .collect();
