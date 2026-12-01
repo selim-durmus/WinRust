@@ -83,7 +83,14 @@ fn phy_name(t: i32) -> &'static str {
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
-const ROWS: usize = 11;
+// Start: apps as a grid of large icons with the name under each (like a macOS launcher), paged rather than scrolled
+const COLS: usize = 5;
+const GRID_ROWS: usize = 4;
+const PAGE: usize = COLS * GRID_ROWS;
+const CELL_W: i32 = 104;
+const CELL_H: i32 = 112;
+const GRID_TOP: i32 = 80;
+const BIG_ICON: i32 = 48; // logical px
 
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
@@ -97,7 +104,8 @@ thread_local! {
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     static CARET: Cell<(usize, usize)> = const { Cell::new((0, 0)) }; // Start search box: caret and selection anchor (char indices)
-    static SCROLL: Cell<usize> = const { Cell::new(0) };
+    static SCROLL: Cell<usize> = const { Cell::new(0) }; // Start: the page of the app grid in view
+    static KEYNAV: Cell<bool> = const { Cell::new(false) }; // Start: arrows / Tab were used, so the selected tile is shown even with nothing typed
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
@@ -597,7 +605,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Quick => (360, 252 + 44 * sliders()),
         Kind::Cal => (330, 340),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (560, 640),
+        Kind::Start => (560, GRID_TOP + CELL_H * grid_rows() as i32 + 82), // the rows, page dots and the power row
         Kind::Menu => (MW, menu_rows().1),
     }
 }
@@ -694,13 +702,53 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
         }
         Kind::Menu => menu_rows().0.into_iter().enumerate().map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect(),
         Kind::Start => {
-            let f = filtered();
-            let s = SCROLL.get();
-            let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, 76 + 40 * i as i32, w - 12, 76 + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
+            let n = filtered().len();
+            let first = SCROLL.get().min(pages(n) - 1) * PAGE;
+            let left = (w - CELL_W * COLS as i32) / 2;
+            let mut v: Vec<_> = (0..PAGE)
+                .filter(|i| first + i < n)
+                .map(|i| {
+                    let (cl, ct) = (left + CELL_W * (i % COLS) as i32, GRID_TOP + CELL_H * (i / COLS) as i32);
+                    (r(cl + 4, ct + 4, cl + CELL_W - 4, ct + CELL_H - 4), Act::App(first + i))
+                })
+                .collect();
             v.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
             v
         }
     }
+}
+
+/// Pages of the Start grid for `n` apps (at least one, so an empty list still has a page to show).
+fn pages(n: usize) -> usize {
+    n.div_ceil(PAGE).max(1)
+}
+
+/// Rows the Start grid shows: just enough for what is listed (one at least, a full page at most), so a few pinned apps
+/// make a short panel and a search grows it.
+fn grid_rows() -> usize {
+    filtered().len().div_ceil(COLS).clamp(1, GRID_ROWS)
+}
+
+/// Start: resizes the open panel to its rows (after typing, or when apps arrive), keeping the edge next to the bar in place.
+unsafe fn refit(hw: HWND) {
+    let (w, h) = (sc(size(Kind::Start).0), sc(size(Kind::Start).1));
+    let mut wr: RECT = zeroed();
+    GetWindowRect(hw, &mut wr);
+    if wr.bottom - wr.top == h {
+        return;
+    }
+    let (x, _) = FIN.get();
+    let y = pop_y(h);
+    FIN.set((x, y));
+    SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+}
+
+/// Moves the Start selection to `s` and turns to its page.
+fn select(s: usize) {
+    SEL.set(s);
+    SCROLL.set(s / PAGE);
+    KEYNAV.set(true);
 }
 
 fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
@@ -909,6 +957,7 @@ pub fn toggle(k: Kind) {
         CARET.set((0, 0));
         SCROLL.set(0);
         SEL.set(0);
+        KEYNAV.set(false);
         PASS.set(None);
         NOTE.set(String::new());
         CONFIRM.set(-1);
@@ -1722,14 +1771,30 @@ unsafe fn paint(hw: HWND, k: Kind) {
             RestoreDC(dc, saved);
             let f = filtered();
             if f.is_empty() {
+                let mid = GRID_TOP + CELL_H * grid_rows() as i32 / 2;
                 if q.is_empty() {
-                    text(dc, "Nothing here yet", r(24, 76, w - 24, 106), pal().text, DT_LEFT);
-                    text(dc, "Drag an app or file onto the Start button to add it", r(24, 106, w - 24, 134), pal().dim, DT_LEFT);
-                    text(dc, "Or search an app and right-click it → Add to Start", r(24, 134, w - 24, 162), pal().dim, DT_LEFT);
+                    text(dc, "Nothing here yet", r(24, mid - 44, w - 24, mid - 16), pal().text, DT_CENTER);
+                    SelectObject(dc, f_small);
+                    text(dc, "Drag an app or file onto the Start button to add it", r(24, mid - 14, w - 24, mid + 8), pal().dim, DT_CENTER);
+                    text(dc, "Or search an app and right-click it → Add to Start", r(24, mid + 8, w - 24, mid + 30), pal().dim, DT_CENTER);
+                    SelectObject(dc, f_txt);
                 } else {
-                    text(dc, "No apps found", r(24, 76, w - 24, 116), pal().dim, DT_LEFT);
+                    text(dc, "No apps found", r(24, mid - 20, w - 24, mid + 20), pal().dim, DT_CENTER);
                 }
             }
+            // more than a page: a dot per page, the one in view filled
+            let np = pages(f.len());
+            if np > 1 {
+                let (cur, d, gap) = (SCROLL.get().min(np - 1), sc(6), sc(14));
+                let x0 = sc(w / 2) - (gap * (np as i32 - 1) + d) / 2;
+                let y = sc(GRID_TOP + CELL_H * grid_rows() as i32 + 6);
+                for p in 0..np {
+                    let x = x0 + gap * p as i32;
+                    fill(dc, RECT { left: x, top: y, right: x + d, bottom: y + d }, if p == cur { pal().text } else { mix(pal().bg, pal().dim, 0.5) }, d);
+                }
+            }
+            let show_sel = !q.is_empty() || KEYNAV.get(); // with nothing typed, no tile looks picked until the keys are used
+            let big = sc(BIG_ICON);
             let rs = rects(k);
             let apps = APPS.lock().unwrap();
             for (rc, a) in &rs {
@@ -1742,41 +1807,31 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
                             if age < 1.0 && !j.0.is_empty() && app.1 == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
                         });
-                        let sel = i == SEL.get(); // what Enter opens
+                        let sel = show_sel && i == SEL.get(); // what Enter opens
+                        let tint = mix(pal().bg, pal().accent, 0.16);
                         if pulse > 0.0 || sel {
                             BUSY.set(BUSY.get() || pulse > 0.0);
-                            fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
+                            fill(dc, *rc, mix(if sel { tint } else { pal().bg }, pal().accent, 0.45 * pulse), sc(14));
                         }
-                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
-                        if sel {
-                            fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
-                        }
+                        g(*a, *rc, if sel { tint } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.2) } else { pal().hover }, sc(14));
                         let ic = ICONS.with_borrow_mut(|m| {
                             *m.entry(app.1.clone()).or_insert_with(|| {
-                                if crate::winset::is_page(&wstr(&app.1)) {
-                                    return item_icon(crate::winset::SETTINGS_APP, icon_px()); // a settings page: the Settings icon
+                                // the shell renders it at the large size; the old loaders (small icons) only as a fallback
+                                let path = wstr(&app.1);
+                                let src = if crate::winset::is_page(&path) { crate::winset::SETTINGS_APP } else { path.as_str() }; // a settings page: the Settings icon
+                                let ic = item_icon(src, big);
+                                if !ic.is_null() || crate::winset::is_page(&path) {
+                                    return ic;
                                 }
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
+                                lnk_icon(&app.1, &lnk_target(&app.1))
                             })
                         });
+                        let cx = (rc.left + rc.right) / 2;
                         if !ic.is_null() {
-                            DrawIconEx(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
+                            DrawIconEx(dc, cx - big / 2, rc.top + sc(14), ic, big, big, 0, null_mut(), DI_NORMAL);
                         }
-                        let path = wstr(&app.1);
-                        let store = path.starts_with("shell:");
-                        text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
                         SelectObject(dc, f_small);
-                        let kind = if sel && !q.is_empty() {
-                            "Enter ↵"
-                        } else if crate::winset::is_page(&path) {
-                            "Setting"
-                        } else if store {
-                            "App"
-                        } else {
-                            ""
-                        };
-                        text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
+                        text(dc, &app.0, RECT { left: rc.left + sc(6), top: rc.top + sc(14 + BIG_ICON + 6), right: rc.right - sc(6), bottom: rc.bottom - sc(8) }, if sel { pal().text } else { mix(pal().text, pal().dim, 0.25) }, DT_CENTER);
                         SelectObject(dc, f_txt);
                     }
                     Act::Power(p) => {
@@ -1829,7 +1884,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
-        WM_PAINT => paint(hw, k),
+        WM_PAINT => {
+            if k == Kind::Start && hw == FH.get() {
+                refit(hw); // typing, pinning or apps found in the background can change how many rows the grid needs
+            }
+            paint(hw, k)
+        }
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
@@ -1917,18 +1977,36 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let up = (wp >> 16) as i16 > 0;
             match k {
                 Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
+                Kind::Start => {
+                    // a notch turns a page; the selection follows to the page's first tile
+                    let (n, p) = (filtered().len(), SCROLL.get());
+                    let p = if up { p.saturating_sub(1) } else { (p + 1).min(pages(n) - 1) };
+                    if p != SCROLL.get() {
+                        SCROLL.set(p);
+                        SEL.set((p * PAGE).min(n.saturating_sub(1)));
+                    }
+                }
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
         }
-        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
-            // arrows move the row Enter opens; the list scrolls to keep it in view
+        WM_KEYDOWN
+            if k == Kind::Start
+                && (wp == VK_DOWN as usize || wp == VK_UP as usize || wp == VK_TAB as usize || ((wp == VK_LEFT as usize || wp == VK_RIGHT as usize) && QUERY.with_borrow(|q| q.is_empty()))) =>
+        {
+            // move the tile Enter opens: Up / Down a row, Tab / Shift+Tab one tile, Left / Right too while the search box is
+            // empty (with text in it they move the caret); the grid turns to the selected tile's page
             let n = filtered().len();
             if n > 0 {
-                let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
-                SEL.set(s);
-                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
+                let s = SEL.get().min(n - 1);
+                let back = wp == VK_LEFT as usize || (wp == VK_TAB as usize && GetKeyState(VK_SHIFT as i32) < 0);
+                let s = match wp as u16 {
+                    VK_DOWN => (s + COLS).min(n - 1),
+                    VK_UP => s.saturating_sub(COLS),
+                    _ if back => s.saturating_sub(1),
+                    _ => (s + 1).min(n - 1),
+                };
+                select(s);
                 InvalidateRect(hw, null(), 0);
             }
         }
