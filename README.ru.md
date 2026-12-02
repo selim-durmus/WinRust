@@ -120,7 +120,7 @@ scripts/        сборка, обновление, релиз
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
-Результат: `target\release\plugin-launcher.exe`, внутри все плагины. Закройте запущенный установщик перед сборкой. Тесты: `cargo test --workspace` (и `cargo test` в `plugins\rust-search`). CI делает то же самое при каждом пуше (`.github/workflows/build.yml`).
+Результат: `target\release\plugin-launcher.exe`, внутри все плагины. Закройте запущенный установщик перед сборкой. Тесты: `cargo test --workspace` (и `cargo test` в `plugins\rust-search`). Заодно он прогоняет сценарии rust-explorer из `plugins\rust-explorer\tests\ui` в настоящем окне за пределами экрана (`rust-explorer --script <файл>`; шаги перечислены в начале `src\auto.rs`), поэтому нужен сеанс с рабочим столом. CI делает то же самое при каждом пуше (`.github/workflows/build.yml`).
 
 | Скрипт | Что делает |
 |---|---|

@@ -1,0 +1,14 @@
+# Typing in the list filters the folder as you type; Esc clears it.
+
+test "typing in the list starts the filter"
+folder report.txt notes.md "Report 2.pdf" photo.jpg
+check count == 4
+type rep
+check filter == rep
+check typing == filter
+check names == "Report 2.pdf, report.txt"
+
+test "Esc clears the filter"
+key esc
+check filter == ""
+check count == 4

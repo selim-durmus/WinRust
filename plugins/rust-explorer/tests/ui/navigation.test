@@ -1,0 +1,27 @@
+# Into a folder and out again: Enter, Backspace, Alt+Left / Alt+Right.
+
+test "Enter opens the focused folder"
+folder docs/inner.txt docs/more/ top.txt
+check names == "docs, top.txt"
+key down
+key enter
+check dir has \docs
+check names == "more, inner.txt"
+
+test "Backspace goes up and keeps the folder you came from picked"
+key backspace
+check names == "docs, top.txt"
+check picked == docs
+
+test "Alt+Left and Alt+Right walk the history (going up is a step of it too)"
+key alt+left
+check dir has \docs
+key alt+right
+check names == "docs, top.txt"
+check picked == docs
+
+test "Alt+Up goes up"
+key enter
+check dir has \docs
+key alt+up
+check names == "docs, top.txt"

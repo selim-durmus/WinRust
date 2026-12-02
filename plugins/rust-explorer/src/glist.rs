@@ -414,6 +414,15 @@ fn select_range(a: usize, b: usize) {
     for k in a.min(b)..=a.max(b) { set_state(k, LVIS_SELECTED, LVIS_SELECTED); }
     set_state(b, LVIS_FOCUSED, LVIS_FOCUSED);
 }
+/// For the test mode (auto.rs): the focused row, the selected rows, and whether the focus ring shows.
+pub fn probe() -> (Option<usize>, Vec<usize>, bool) {
+    let ring = CUE.get() && focused().is_some() && (unsafe { GetFocus() } == hwnd() || V.with_borrow(|v| v.edit != 0));
+    (focused(), selected_rows(), ring)
+}
+
+/// Something is moving (frames are asked for): the test mode waits for it to finish.
+pub fn animating() -> bool { ON.load(Relaxed) != 0 }
+
 fn selected_rows() -> Vec<usize> {
     let (mut v, mut i, n) = (vec![], -1isize, rows_n());
     loop {

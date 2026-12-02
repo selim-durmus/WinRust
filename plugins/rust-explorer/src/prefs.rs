@@ -62,7 +62,10 @@ impl Prefs {
     }
 }
 
-pub fn base() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer") }
+pub fn base() -> PathBuf {
+    if let Some(d) = super::auto::data_dir() { return d; } // a test script runs: a fresh folder of its own
+    PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer")
+}
 
 pub fn read(name: &str) -> String { fs::read_to_string(base().join(name)).unwrap_or_default() }
 

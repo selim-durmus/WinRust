@@ -120,7 +120,7 @@ Needs Windows x64, Rust stable (1.85+) with the MSVC toolchain.
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
-Result: `target\release\plugin-launcher.exe`, with every plugin inside. Close a running installer first. Tests: `cargo test --workspace` (and `cargo test` in `plugins\rust-search`). CI runs the same on every push (`.github/workflows/build.yml`).
+Result: `target\release\plugin-launcher.exe`, with every plugin inside. Close a running installer first. Tests: `cargo test --workspace` (and `cargo test` in `plugins\rust-search`). It also runs the rust-explorer scripts in `plugins\rust-explorer\tests\ui` in a real window off the screen (`rust-explorer --script <file>`; the steps are listed at the top of `src\auto.rs`), so it needs a desktop session. CI runs the same on every push (`.github/workflows/build.yml`).
 
 | Script | What it does |
 |---|---|

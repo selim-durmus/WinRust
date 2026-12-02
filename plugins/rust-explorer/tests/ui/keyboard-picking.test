@@ -1,0 +1,52 @@
+# Picking several items far apart from the keyboard, as in Explorer: Ctrl+arrows move only the focus (a ring shows
+# where), Ctrl+Space picks or drops the focused item, Ctrl+Shift+arrows add a range. The ring goes on any other key.
+
+test "details: Ctrl+arrows move only the focus"
+folder a.txt b.txt c.txt d.txt e.txt f.txt
+key down
+check picked == a.txt
+key ctrl+down 2
+check focus == c.txt
+check picked == a.txt
+check ring == yes
+
+test "details: Ctrl+Space picks, then drops, the focused item"
+key ctrl+space
+check picked == "a.txt, c.txt"
+key ctrl+space
+check picked == a.txt
+key ctrl+space
+check picked == "a.txt, c.txt"
+
+test "details: Space alone picks while the ring shows"
+key ctrl+down 2
+key space
+check picked == "a.txt, c.txt, e.txt"
+check ring == yes
+
+test "details: Ctrl+Shift+arrows add a range to what is picked"
+key ctrl+up 4
+check focus == a.txt
+key ctrl+shift+down
+check picked has b.txt
+check picked has e.txt
+
+test "details: a plain arrow picks only the next item and the ring goes"
+key down
+check picked == c.txt
+check ring == no
+
+test "icons: Ctrl+arrows move only the focus"
+view icons
+check view == "L Icons"
+key home
+check picked == a.txt
+key ctrl+right 2
+check focus == c.txt
+check picked == a.txt
+check ring == yes
+key ctrl+space
+check picked == "a.txt, c.txt"
+key right
+check picked == d.txt
+check ring == no

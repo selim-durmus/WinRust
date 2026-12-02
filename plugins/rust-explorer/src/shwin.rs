@@ -59,6 +59,7 @@ pub fn navigated(h: *mut c_void, dir: &Path) {
 
 /// WM_SHWIN wp 0: puts the window in the shell's list the first time, and tells the list the folder shown.
 pub fn update(h: *mut c_void) {
+    if super::auto::on() { return; } // a test script's window is no folder window for "Show in folder"
     let dir = shown();
     // a folder can have two ids: the plain path's (ILCreateFromPathW: what Firefox and Chrome pass) and the parsed
     // one (SHParseDisplayName: Downloads, Documents... under the user's folder). The list matches ids byte for byte,

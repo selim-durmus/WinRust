@@ -23,10 +23,12 @@
 //   that rs-shell converts into %LOCALAPPDATA%\rs-shell\wallpaper.bmp, "fill" style, scaled once at start.
 //   shortcuts: wallpaper is loaded once (changing it needs a restart), icon labels are always white, no background menu /
 //   drag-to-position / auto-arrange, items from the public desktop can't be renamed.
+// rust-explorer --script <file | -> - the test mode (auto.rs): runs a script of keys and checks in the real window, off the screen.
 #![windows_subsystem = "windows"]
 use std::{cell::{Cell, RefCell}, env, fs, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed}, mpsc}, time::Duration};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{BLACK_BRUSH, GetStockObject, InvalidateRect}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT}, Shell::*, WindowsAndMessaging::*}};
 
+mod auto; // test mode: rust-explorer --script runs steps in the real window off the screen and checks what it shows
 mod fsx; // fast listing and the subfolder crawl
 mod glist; // the GPU-drawn list (smooth scrolling), being built
 mod inuse; // our own "File in use" window: which program has it open, end it, try again
@@ -2117,6 +2119,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let home = env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from);
                 let (tabs, active) = if desk() {
                     (vec![sh::desktop_dirs().into_iter().next().unwrap_or_default()], 0)
+                } else if auto::on() {
+                    (vec![auto::start_dir()], 0)
                 } else if let Some(a) = env::args().nth(1) {
                     (vec![PathBuf::from(a)], 0)
                 } else {
@@ -2511,6 +2515,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 fn main() {
     // started as admin from the "File in use" window to end a program or stop a service: do it and quit
     if let Some(code) = locks::helper() { std::process::exit(code); }
+    let script = auto::script_arg(); // rust-explorer --script <file | ->: the test mode
     // a panic ends the window (it happens inside a window procedure); what it was is kept in %TEMP%\rx-panic.log
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write;
@@ -2553,6 +2558,14 @@ fn main() {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: inst, lpszClassName: w("SHELLDLL_DefView").as_ptr(), ..std::mem::zeroed() });
             let d = CreateWindowExW(WS_EX_TOOLWINDOW, pm.as_ptr(), w("rs-desktop").as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), 0 as _, 0 as _, inst, ptr::null());
             SetWindowPos(d, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        } else if let Some(lines) = script {
+            // the test mode: left of every screen, no taskbar button, never activated
+            let (ww, wh) = (ui::sc(1000), ui::sc(660));
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN) - ww - 200;
+            let main = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, 0, ww, wh, 0 as _, 0 as _, inst, ptr::null());
+            SetWindowPos(main, ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(main, SW_SHOWNOACTIVATE);
+            auto::start(main, lines);
         } else {
             let main = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
             // measure the frame again now that WM_NCCALCSIZE takes the title bar away

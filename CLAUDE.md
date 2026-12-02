@@ -25,6 +25,7 @@
 
 - Полная сборка: `powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1` (плагины → `payload\` → установщик).
 - Только плагины: `scripts\build-plugins.ps1`. Только установщик: `cargo build --release -p plugin-launcher` (нужен заполненный `payload\`).
+- **rust-explorer проверяй сам, сценарием**, прежде чем просить пользователя: `target\debug\rust-explorer.exe --script <файл | ->`, вывод читать через пайп (`| cat`). Окно настоящее, но за экраном, без кнопки на панели и со своими настройками в `%TEMP%\rx-test` (настоящие настройки, вкладки и недавние не трогаются). Шаги: `folder a.txt sub/`, `open <путь>`, `view icons`, `key ctrl+shift+down 2`, `type текст`, `check picked == "a.txt, c.txt"` (также `!=`, `has`), `dump`, `screenshot <имя>` (PNG в `%TEMP%\rx-test\shots`, смотреть через Read), `wait <мс>`; поля перечислены в начале `src/auto.rs`. Код выхода = число проваленных проверок. На каждую новую клавиатурную функцию или исправление добавляй сценарий в `plugins/rust-explorer/tests/ui/*.test`: их гоняют `cargo test` (`tests/ui.rs`) и CI. Клавиши в сценариях нажимай только в папках из `folder`: Delete и подобное по-настоящему меняют файлы.
 - Тесты: `cargo test --workspace` и `cargo test` в `plugins\rust-search`. У самого установщика тестового exe нет (`test = false`: манифест требует админа).
 - Интерфейс всех программ только на английском: тексты пиши прямо строками (макросов `t!`/`tf!`/`en!` и переключателя языка больше нет).
 
