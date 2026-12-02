@@ -430,7 +430,7 @@ pub fn reset() {
     let dir = ST.with(|c| c.try_borrow().map(|s| s.dir.clone()).unwrap_or_default());
     let new_dir = V.with_borrow_mut(|v| { let n = v.dir != dir; if n { v.top = 0.0; v.goal = 0.0; v.t0 = None; v.dir = dir; } n });
     GPU.with_borrow_mut(|g| if let Some(g) = g { g.texts.clear(); if new_dir { g.pics.clear(); } });
-    if new_dir { COUNTS.with_borrow_mut(|c| c.clear()); }
+    if new_dir { COUNTS.with_borrow_mut(|c| c.clear()); CUE.set(false); }
     clamp();
     if new_dir { if let Some(f) = focused() { show_now(f); } }
     invalidate();
@@ -813,6 +813,20 @@ unsafe fn draw(g: &mut Gpu, cw: i32, ch: i32) {
             }
         }
     }
+    // the focus ring, while Ctrl moves the focus apart from the selection
+    if let Some(f) = focused().filter(|_| focus && CUE.get()) {
+        let (bx, by, bw, bh) = item_box(f);
+        let by = by - top + hh;
+        let (l, t, r, b, rad) = match md {
+            Mode::Rows => (sc(6), by + 1, (*columns().last().unwrap()).min(cw) - sc(6), by + bh - 1, sc(5)),
+            Mode::Icons => (bx + sc(2), by + sc(2), bx + bw - sc(2), by + bh - sc(2), sc(8)),
+            Mode::List => (bx + sc(2), by + 1, bx + bw - sc(4), by + bh - 1, sc(5)),
+        };
+        let wd = sc(1).max(1) as f32;
+        paint(pal().accent);
+        let rr = D2D1_ROUNDED_RECT { rect: rf(l as f32 + wd / 2.0, t as f32 + wd / 2.0, r as f32 - wd / 2.0, b as f32 - wd / 2.0), radiusX: rad as f32, radiusY: rad as f32 };
+        dc.DrawRoundedRectangle(&rr, &brush, wd, None);
+    }
     if rows_n() == 0 {
         // an empty folder (or nothing found) says so
         let msg = if ui::searching() || filtering() { "Nothing found" } else { "This folder is empty" };
@@ -1156,25 +1170,45 @@ pub unsafe fn edit_colors(dc: HDC, e: HWND) -> Option<LRESULT> {
 
 // ---------- input ----------
 
-/// Arrow keys in the grid views, here (the system list behind lays its icons out its own way): moves the focus a cell
-/// or a row (Shift reaches from the last picked one) and glides it into view.
-unsafe fn grid_key(vk: u32) -> bool {
+thread_local! { static CUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; } // a ring shows the focus (Ctrl moved it apart from the selection)
+
+/// Keys that move the focus, here: in the grid views all of them (the system list behind lays its icons out its own
+/// way), in the rows only with Ctrl (the system list draws nothing here). An arrow moves the focus a cell or a row and
+/// picks that one, Shift reaches from the last picked one, Ctrl moves only the focus (a ring shows where; Ctrl+Shift adds
+/// the reach to what is picked) and Ctrl+Space picks or drops the focused one, so several items far apart can be picked
+/// from the keyboard, as in Explorer.
+unsafe fn nav_key(vk: u32) -> bool {
+    let (ctrl, shift) = (GetKeyState(VK_CONTROL as i32) < 0, GetKeyState(VK_SHIFT as i32) < 0);
+    let rows = mode() == Mode::Rows;
+    if rows && !ctrl { return false; }
     let n = rows_n();
     if n == 0 { return false; }
-    let g = grid();
-    let rows_in_view = ((client().bottom / g.ch).max(1) as usize) * g.cols;
-    let cur = focused().unwrap_or(0) as isize;
+    let cur = focused();
+    if vk == 0x20 {
+        if !ctrl { return false; }
+        let Some(i) = cur else { return false };
+        set_state(i, LVIS_SELECTED, if is_sel(i) { 0 } else { LVIS_SELECTED });
+        put(lv(), LVM_SETSELECTIONMARK, 0, i as isize);
+        CUE.set(true);
+        invalidate();
+        return true;
+    }
+    let (cols, step) = if rows { (1, row_h()) } else { let g = grid(); (g.cols as isize, g.ch) };
+    let page = ((client().bottom - head_h()) / step).max(1) as isize * cols;
+    let c = cur.unwrap_or(0) as isize;
     let to = match vk {
-        0x25 => cur - 1, 0x27 => cur + 1, 0x26 => cur - g.cols as isize, 0x28 => cur + g.cols as isize,
-        0x21 => cur - rows_in_view as isize, 0x22 => cur + rows_in_view as isize, 0x24 => 0, 0x23 => n as isize - 1,
+        0x25 if !rows => c - 1, 0x27 if !rows => c + 1, 0x26 => c - cols, 0x28 => c + cols,
+        0x21 => c - page, 0x22 => c + page, 0x24 => 0, 0x23 => n as isize - 1,
         _ => return false,
     }.clamp(0, n as isize - 1) as usize;
-    if GetKeyState(VK_SHIFT as i32) < 0 {
-        let mark = usize::try_from(put(lv(), LVM_GETSELECTIONMARK, 0, 0)).unwrap_or(cur as usize);
-        select_range(mark, to);
-    } else {
-        select_only(to);
+    let mark = || usize::try_from(put(lv(), LVM_GETSELECTIONMARK, 0, 0)).ok().filter(|&m| m < n).unwrap_or(c as usize);
+    match (ctrl, shift) {
+        (true, false) => set_state(to, LVIS_FOCUSED, LVIS_FOCUSED),
+        (true, true) => { let m = mark(); for k in m.min(to)..=m.max(to) { set_state(k, LVIS_SELECTED, LVIS_SELECTED); } set_state(to, LVIS_FOCUSED, LVIS_FOCUSED); }
+        (false, true) => select_range(mark(), to),
+        (false, false) => select_only(to),
     }
+    CUE.set(ctrl);
     ensure_visible(to);
     invalidate();
     true
@@ -1230,6 +1264,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             SetFocus(h);
+            CUE.set(false);
             let cr = client();
             if m == WM_LBUTTONDOWN && x >= cr.right - sc(10) && y >= head_h() && max_top() > 0.0 {
                 SetCapture(h); // the scrollbar, held
@@ -1387,7 +1422,8 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         // keys go to the system list behind: it moves the focus and the selection and tells the window (shortcuts,
         // type-to-filter, Enter); this list follows with a glide. In the grid views the arrows are handled here.
         WM_KEYDOWN | WM_KEYUP | WM_CHAR => {
-            if m == WM_KEYDOWN && mode() != Mode::Rows && GetKeyState(VK_CONTROL as i32) >= 0 && grid_key(wp as u32) { return 0; }
+            if m == WM_KEYDOWN && nav_key(wp as u32) { return 0; }
+            if m == WM_KEYDOWN && !matches!(wp, 0x10..=0x12) { CUE.set(false); } // any other key: the ring goes (Shift / Ctrl / Alt alone keep it)
             let before = focused();
             SendMessageW(lv(), m, wp, lp);
             if m == WM_KEYDOWN {
