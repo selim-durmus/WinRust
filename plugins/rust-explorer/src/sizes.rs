@@ -271,7 +271,7 @@ pub fn more(dirs: Vec<PathBuf>) {
 
 fn add(s: &mut Sched, dirs: Vec<PathBuf>) {
     for d in dirs {
-        if remote(&d) || s.walks.iter().any(|w| w.root == d) { continue; }
+        if remote(&d) || crate::zip::inside(&d) || s.walks.iter().any(|w| w.root == d) { continue; } // nothing on disk to count inside a zip
         if lock(&STORE).get(&key(&d)).is_some_and(fresh) { continue; }
         watch(drive(&d));
         let id = s.next;

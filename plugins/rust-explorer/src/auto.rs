@@ -7,7 +7,11 @@
 //!   test <name>              a label for the checks that follow
 //!   folder <entry> ...       a new folder under %TEMP%\rx-test with these entries (a trailing \ or / makes a folder),
 //!                            shown in the window
-//!   open <path>              shows that folder
+//!   zip <name> <entry> ...   a zip archive in the shown folder with these entries (a trailing / makes a folder), the
+//!                            folder listed again
+//!   copyto <folder>          the picked items dropped into <folder> (under the newest test folder; made if missing; a zip too),
+//!                            as a drag or Ctrl+C, Ctrl+V would
+//!   open <path>              shows that folder (a zip, or a folder inside one, too); relative to the newest test folder
 //!   view details|tree|list|icons
 //!   key <keys> [times]       e.g. `key ctrl+shift+right 2`: ctrl, shift, alt and one key name (a..z, 0..9, f1..f12,
 //!                            enter, esc, space, tab, backspace, delete, insert, home, end, pgup, pgdn, left, right, up,
@@ -75,6 +79,7 @@ struct Run {
     held: u8, // modifiers the last `key` held down: let go before the next step
     quiet: u8, // settled ticks in a row
     focus: HWND, // where the keys went last
+    packing: Option<(PathBuf, Option<std::time::SystemTime>)>, // a zip being written by a drop into it, and its time before
 }
 
 thread_local! {
@@ -114,7 +119,7 @@ pub fn script_arg() -> Option<Vec<String>> {
 /// waits, so each step starts after what the last one set off has been handled).
 pub fn start(h: HWND, lines: Vec<String>) {
     let now = Instant::now();
-    RUN.set(Some(Run { h, lines, at: 0, checks: 0, failed: 0, folders: 0, t0: now, step_t: now, wait_until: now, held: 0, quiet: 0, focus: ptr::null_mut() }));
+    RUN.set(Some(Run { h, lines, at: 0, checks: 0, failed: 0, folders: 0, t0: now, step_t: now, wait_until: now, held: 0, quiet: 0, focus: ptr::null_mut(), packing: None }));
     unsafe {
         let list = if glist::active() { glist::hwnd() } else { ST.with_borrow(|st| st.list) };
         SetFocus(list);
@@ -155,6 +160,12 @@ unsafe fn step(r: &mut Run) -> bool {
         release(held);
         r.quiet = 0;
         return false;
+    }
+    // a drop into a zip is packed in by the shell on its own thread: wait until the zip has been written (10 s at most)
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let Some((z, before)) = &r.packing {
+        if modified(z) == *before && now.duration_since(r.step_t) < Duration::from_secs(10) { return false; }
+        r.packing = None;
     }
     let busy = PENDING.with_borrow(|p| p.is_some()) || glist::animating();
     if busy && now.duration_since(r.step_t) < SETTLE_MAX {
@@ -224,9 +235,28 @@ unsafe fn run_line(r: &mut Run, line: &str) -> Result<(), String> {
             load(r.h, d);
             Ok(())
         }
+        "zip" => {
+            let (name, entries) = args.split_first().ok_or("zip <name> <entry> ...")?;
+            fs::write(cur_dir().join(name), zip_bytes(entries)).map_err(|e| e.to_string())?;
+            reload(r.h);
+            Ok(())
+        }
+        "copyto" => {
+            // the picked items dropped into a folder (relative to the newest test folder), as a drag or Ctrl+C, Ctrl+V does
+            let to = base().join(format!("f{}", r.folders)).join(rest.trim_matches('"'));
+            if !to.exists() { fs::create_dir_all(&to).map_err(|e| e.to_string())?; }
+            let (dir, rows) = ST.with_borrow(|st| (st.dir.clone(), st.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()));
+            let picked: Vec<PathBuf> = glist::probe().1.into_iter().filter_map(|i| rows.get(i)).map(|n| dir.join(n)).collect();
+            if picked.is_empty() { return Err("nothing picked".into()); }
+            let zip = zip::archive(&to).map(Path::to_path_buf);
+            r.packing = zip.map(|z| { let t = fs::metadata(&z).and_then(|m| m.modified()).ok(); (z, t) });
+            let seen = sh::drop_copy(r.h as _, &picked, &to).map_err(|e| e.to_string())?;
+            say(&format!("  dropped {}", seen.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
+            Ok(())
+        }
         "open" => {
-            let p = PathBuf::from(rest.trim_matches('"'));
-            if !p.is_dir() { return Err("no such folder".into()); }
+            let p = base().join(format!("f{}", r.folders)).join(rest.trim_matches('"')); // an absolute path stays as it is
+            if !p.is_dir() && !zip::browsable(&p) { return Err("no such folder".into()); }
             load(r.h, p);
             Ok(())
         }
@@ -464,4 +494,48 @@ mod tests {
         assert_eq!(vk_of("f13"), None);
         assert_eq!(vk_of("nope"), None);
     }
+}
+
+/// A zip archive (stored, nothing compressed) holding `entries`: files with "x" in them, folders for a trailing `/`.
+fn zip_bytes(entries: &[String]) -> Vec<u8> {
+    fn crc32(d: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in d {
+            c ^= b as u32;
+            for _ in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }; }
+        }
+        !c
+    }
+    let (mut out, mut cd) = (vec![], vec![]);
+    let le16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_le_bytes());
+    let le32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_le_bytes());
+    for e in entries {
+        let name = e.replace('\\', "/");
+        let data: &[u8] = if name.ends_with('/') { b"" } else { b"x" };
+        let (crc, at) = (crc32(data), out.len() as u32);
+        // local header, then the central directory entry for it; time 2026-01-01 00:00
+        for (v, central) in [(&mut out, false), (&mut cd, true)] {
+            le32(v, if central { 0x0201_4b50 } else { 0x0403_4b50 });
+            if central { le16(v, 20); }
+            for x in [20, 0x0800, 0, 0, 0x5C21] { le16(v, x); } // version, UTF-8 names, stored, time, date
+            for x in [crc, data.len() as u32, data.len() as u32] { le32(v, x); }
+            le16(v, name.len() as u16);
+            le16(v, 0);
+            if central {
+                for x in [0, 0, 0] { le16(v, x); }
+                le32(v, if name.ends_with('/') { 0x10 } else { 0 });
+                le32(v, at);
+            }
+            v.extend(name.as_bytes());
+            if !central { v.extend(data); }
+        }
+    }
+    let (n, at, len) = (entries.len() as u16, out.len() as u32, cd.len() as u32);
+    out.extend(cd);
+    le32(&mut out, 0x0605_4b50);
+    for x in [0, 0, n, n] { le16(&mut out, x); }
+    le32(&mut out, len);
+    le32(&mut out, at);
+    le16(&mut out, 0);
+    out
 }

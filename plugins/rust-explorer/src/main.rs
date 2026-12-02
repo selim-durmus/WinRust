@@ -12,6 +12,8 @@
 // search the whole tree below, crawled once by several threads and then filtered in memory on every key press.
 // Up/Down in the filter move through the list, Enter opens, Esc clears. Ctrl+Shift+F or "? terms" in the address bar =
 // the whole PC through the rust-search service.
+// Zip files open as folders, through Windows' own compressed-folder handler (zip.rs): files inside open through the shell,
+// copy / drag out and drops in work; a zip inside a zip is shown from a copy unpacked to %TEMP%, as Explorer does.
 // Side pane: recents, bookmarks (Ctrl+D or the star), drives, places; the last tabs come back at start (prefs.rs).
 // Settings: the gear (or Ctrl+,) opens a page with the options (opts.rs).
 // shortcuts: icons are extension-based (exe/lnk/ico/url/scr per file) and synchronous (thumbnails: one background thread,
@@ -40,6 +42,7 @@ mod shwin; // a folder window to the shell, like Explorer's: "Show in folder" of
 mod sizes; // what is inside each folder, counted in the background
 mod thumbs; // pictures of the icon view, drawn at any zoom
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
+mod zip; // zip archives shown as folders, through Windows' own compressed-folder handler
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
@@ -264,7 +267,7 @@ pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
 /// System image-list index. Extension-based (no disk access) except for files that carry their own icon.
 fn icon_of(p: &PathBuf, dir: bool) -> i32 {
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let own = !dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr");
+    let own = !dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr") && !zip::inside(p);
     let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let attr = if dir { 0x10 } else { 0x80 }; // DIRECTORY / NORMAL
     let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | if own { 0 } else { SHGFI_USEFILEATTRIBUTES };
@@ -293,6 +296,11 @@ fn label(dir: &PathBuf) -> String {
 /// Rows of `dir`, sorted. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable. Runs on worker threads too (only atomics are read).
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+    if zip::inside(dir) {
+        let mut rows: Vec<Row> = zip::list(dir)?.into_iter().map(|i| Row { name: i.name, dir: i.dir, size: i.size, time: i.time, icon: -1, sub: (0, 0), depth: 0, open: false }).collect();
+        sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+        return Some(rows);
+    }
     let mut dirs = vec![dir.clone()];
     if desk() { dirs.extend(sh::desktop_dirs().into_iter().skip(1)); }
     let hidden = !desk() && SHOW_HIDDEN.load(Relaxed);
@@ -523,6 +531,7 @@ fn crawl_for(h: HWND, dir: &Path) -> Arc<fsx::Crawl> {
 fn watch(h: HWND, dir: &Path) {
     use windows_sys::Win32::{Storage::FileSystem::*, System::Threading::WaitForSingleObject};
     let g = WATCH_GEN.fetch_add(1, Relaxed) + 1;
+    let dir = zip::archive(dir).and_then(Path::parent).unwrap_or(dir); // inside a zip: the zip itself being rewritten
     let (hw, p): (isize, Vec<u16>) = (h as isize, dir.as_os_str().encode_wide().chain([0]).collect());
     std::thread::spawn(move || unsafe {
         let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
@@ -779,16 +788,19 @@ fn sort_click(h: HWND, c: usize) {
     glist::reset();
 }
 
-/// Opens row `i`: a folder here, a picture in photoview, anything else with its program.
+/// Opens row `i`: a folder (or a zip, like Explorer) here, a picture in photoview, anything else with its program.
 fn open_row(h: HWND, i: usize) {
     let hit = ST.with_borrow(|st| st.rows.get(i).map(|r| (st.dir.join(&r.name), r.dir)));
     let Some((p, is_dir)) = hit else { return };
+    let p = if zip::nested(&p) { let Some(t) = zip::unpack(h as isize, &p) else { return }; t } else { p }; // shown from a copy
+    let is_dir = is_dir || zip::is_zip(&p);
     if is_dir && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
     else if is_dir { load(h, p) }
     else { open_file(&p) }
 }
 
 fn open_file(p: &Path) {
+    if zip::inside(p) { zip::open(p); return; } // unpacked by the shell first; no recent place (it opens from a temporary copy)
     remember(p.to_path_buf());
     if let Some(exe) = tool("photoview").filter(|_| is_pic(p)) { let _ = std::process::Command::new(exe).arg(p).spawn(); }
     else { unsafe { ShellExecuteW(0 as _, ptr::null(), w(&p.to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) }; }
@@ -915,7 +927,7 @@ fn edit_label(list: HWND, i: usize) {
 }
 
 fn open_in_new_tab(h: HWND, p: PathBuf) {
-    if !p.is_dir() { open_file(&p); return; }
+    if !p.is_dir() && !zip::browsable(&p) { open_file(&p); return; }
     tab_new();
     load(h, p);
 }
@@ -1451,6 +1463,7 @@ mod sh {
     /// Items a program has open are not left to the shell's "File in use" prompt: our own window (inuse.rs) says which
     /// program it is, can end it, and the items are tried again.
     pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<()> {
+        if matches!(op, Op::Copy | Op::Move) && super::zip::inside(to) { return drop_into(h, op, from, to); }
         let sink: IFileOperationProgressSink = Sink::default().into();
         let mut items = from.to_vec();
         let r = loop {
@@ -1470,6 +1483,24 @@ mod sh {
         if !copied.is_empty() { push_undo(Undo::Copied(copied)); }
         if !recycled.is_empty() { push_undo(Undo::Recycled(recycled)); }
         r
+    }
+
+    /// Into a zip the copy engine cannot go (it takes the zip for a missing folder and offers to make one): the items are
+    /// handed to the zip folder's own drop target, as Explorer does on a drop, and the shell packs them in.
+    fn drop_into(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<()> {
+        unsafe {
+            let data: IDataObject = ui(HWND(h), from)?;
+            let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(to).as_ptr()), None)?;
+            let dt: IDropTarget = folder.BindToHandler(None, &BHID_SFViewObject)?;
+            // what a drop with the left button holds (with no button it is taken for a right-button drop, which asks with a
+            // menu): Ctrl for a copy (1 = MK_LBUTTON, 8 = MK_CONTROL)
+            let (k, want) = if op == Op::Move { (MODIFIERKEYS_FLAGS(1), DROPEFFECT_MOVE) } else { (MODIFIERKEYS_FLAGS(1 | 8), DROPEFFECT_COPY) };
+            let (pt, mut e) = (POINTL::default(), want);
+            dt.DragEnter(&data, k, pt, &mut e)?;
+            if e.0 & want.0 == 0 { let _ = dt.DragLeave(); return Err(E_FAIL.into()); }
+            e = want;
+            dt.Drop(&data, k, pt, &mut e)
+        }
     }
 
     /// One run of the operation. It runs without the shell's error windows (FOF_NOERRORUI: the shell's own
@@ -1647,6 +1678,15 @@ mod sh {
         }
     }
 
+    /// A drop of `paths` into `to` without the mouse, for the test mode: the data object a drag of them carries, read the
+    /// way the drop target reads it, then copied. Returns the paths the drop target saw.
+    pub fn drop_copy(h: *mut c_void, paths: &[PathBuf], to: &PathBuf) -> Result<Vec<PathBuf>> {
+        let data: IDataObject = ui(HWND(h), paths)?;
+        let got = hdrop_paths(&data)?;
+        fileop(h, Op::Copy, &got, to)?;
+        Ok(got)
+    }
+
     /// Starts an OLE drag of `paths` (blocks until dropped).
     pub fn drag(h: *mut c_void, paths: &[PathBuf]) -> Result<()> {
         unsafe {
@@ -1660,7 +1700,10 @@ mod sh {
     fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
         unsafe {
             let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0 as u32, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-            let mut med = o.GetData(&fmt)?;
+            let Ok(mut med) = o.GetData(&fmt) else {
+                let items = super::zip::item_paths(o); // dragged or copied out of a zip: shell items, no file list
+                return if items.is_empty() { Err(Error::from(DV_E_FORMATETC)) } else { Ok(items) };
+            };
             let hd = HDROP(med.u.hGlobal.0);
             let mut out = vec![];
             for i in 0..DragQueryFileW(hd, u32::MAX, None) {
@@ -1698,7 +1741,9 @@ mod sh {
     fn drop_effect(paths: &[PathBuf], to: &PathBuf, k: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
         if paths.is_empty() { return effect(k); }
         if paths.iter().any(|p| p == to || to.starts_with(p)) || paths.iter().all(|p| p.parent() == Some(to.as_path())) { return DROPEFFECT_NONE; }
-        if k.0 & 8 != 0 || paths[0].components().next() != to.components().next() { DROPEFFECT_COPY } else { DROPEFFECT_MOVE }
+        // out of a zip or into one: a copy, as in Explorer (a move would unpack and then delete from the archive)
+        let zipped = super::zip::inside(&paths[0]) || super::zip::inside(to);
+        if k.0 & 8 != 0 || zipped || paths[0].components().next() != to.components().next() { DROPEFFECT_COPY } else { DROPEFFECT_MOVE }
     }
 
     fn effect(k: MODIFIERKEYS_FLAGS) -> DROPEFFECT { if k.0 & 8 != 0 { DROPEFFECT_COPY } else { DROPEFFECT_MOVE } } // 8 = MK_CONTROL
@@ -2125,7 +2170,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     (vec![PathBuf::from(a)], 0)
                 } else {
                     SAVES_SESSION.set(true);
-                    let (t, a) = if prefs_now().restore_tabs { prefs::restore(&prefs::read("session.txt"), |p| p.is_dir()) } else { (vec![], 0) };
+                    let (t, a) = if prefs_now().restore_tabs { prefs::restore(&prefs::read("session.txt"), |p| p.is_dir() || zip::browsable(p)) } else { (vec![], 0) };
                     if t.is_empty() { (vec![home], 0) } else { (t, a) }
                 };
                 let start = tabs[active].clone();
@@ -2178,7 +2223,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     10 => opts::open(h),
                     11 => toggle_mark(h, cur_dir()),
                     // a place in the side pane: a folder opens here, a recent file with its program
-                    20 => { if let Some((p, _)) = ui::nav_item(lp as usize) { if p.as_os_str() == ui::RECYCLE_BIN { open_shell_place(&p) } else if p.is_dir() { load(h, p) } else { open_file(&p) } } }
+                    20 => { if let Some((p, _)) = ui::nav_item(lp as usize) { if p.as_os_str() == ui::RECYCLE_BIN { open_shell_place(&p) } else if p.is_dir() || zip::browsable(&p) { load(h, p) } else { open_file(&p) } } }
                     21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
                     22 => nav_menu(h, lp as usize),
                     23 => { if let Some((p, _)) = ui::nav_item(lp as usize) { if p.as_os_str() == ui::RECYCLE_BIN { open_shell_place(&p) } else { open_in_new_tab(h, p); } } } // middle click
@@ -2488,7 +2533,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let text = String::from_utf16_lossy(&buf[..n]);
                     if let Some(q) = text.trim().strip_prefix('?') {
                         if !q.trim().is_empty() { search(h, q.trim()); SetFocus(list); return 0; } // keep the query in the bar
-                    } else if p.is_dir() { load(h, p); }
+                    } else if p.is_dir() || zip::browsable(&p) { load(h, p); }
                 }
                 SetWindowTextW(edit, w(&cur_dir().to_string_lossy()).as_ptr()); // also undoes a bad path / Esc
                 SetFocus(list);

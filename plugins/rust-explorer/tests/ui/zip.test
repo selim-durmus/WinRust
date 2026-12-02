@@ -1,0 +1,55 @@
+# A zip opens as a folder in the window (Windows' own compressed-folder handler lists it), as in Explorer.
+
+test "Enter on a zip shows what is in it"
+folder a.txt
+zip pack.zip readme.txt docs/ docs/inner.txt docs/deeper/
+check names == "a.txt, pack.zip"
+key end
+key enter
+check dir has \pack.zip
+check names == "docs, readme.txt"
+
+test "A folder inside the zip opens too"
+key home
+key enter
+check dir has \pack.zip\docs
+check names == "deeper, inner.txt"
+
+test "Backspace walks back out, the place you came from picked"
+key backspace
+check names == "docs, readme.txt"
+check picked == docs
+key backspace
+check names == "a.txt, pack.zip"
+check picked == pack.zip
+
+test "The filter works inside a zip"
+key enter
+type read
+check names == readme.txt
+
+test "Files picked in a zip copy out of it"
+key esc
+key backspace
+key enter
+key end
+key shift+home
+copyto out
+open out
+check names == "docs, readme.txt"
+key home
+key enter
+check names == "deeper, inner.txt"
+
+test "Files dropped on a zip go into it, and a zip inside a zip opens too (from a copy, as in Explorer)"
+zip inner.zip x.txt
+check names == "deeper, inner.txt, inner.zip"
+key end
+copyto pack.zip
+open pack.zip
+check names == "docs, inner.zip, readme.txt"
+key home
+key down
+key enter
+check dir has \inner.zip
+check names == x.txt
