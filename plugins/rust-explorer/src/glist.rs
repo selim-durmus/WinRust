@@ -1170,29 +1170,34 @@ pub unsafe fn edit_colors(dc: HDC, e: HWND) -> Option<LRESULT> {
 
 // ---------- input ----------
 
-thread_local! { static CUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; } // a ring shows the focus (Ctrl moved it apart from the selection)
+thread_local! {
+    static CUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; // a ring shows the focus (Ctrl moved it apart from the selection)
+    static SPACE_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; // a Space handled here: its WM_CHAR is not typed into the filter
+}
 
 /// Keys that move the focus, here: in the grid views all of them (the system list behind lays its icons out its own
 /// way), in the rows only with Ctrl (the system list draws nothing here). An arrow moves the focus a cell or a row and
 /// picks that one, Shift reaches from the last picked one, Ctrl moves only the focus (a ring shows where; Ctrl+Shift adds
-/// the reach to what is picked) and Ctrl+Space picks or drops the focused one, so several items far apart can be picked
-/// from the keyboard, as in Explorer.
+/// the reach to what is picked) and Space (with Ctrl, or alone while the ring shows) picks or drops the focused one, so
+/// several items far apart can be picked and dropped again from the keyboard, as in Explorer.
 unsafe fn nav_key(vk: u32) -> bool {
     let (ctrl, shift) = (GetKeyState(VK_CONTROL as i32) < 0, GetKeyState(VK_SHIFT as i32) < 0);
     let rows = mode() == Mode::Rows;
-    if rows && !ctrl { return false; }
     let n = rows_n();
     if n == 0 { return false; }
     let cur = focused();
     if vk == 0x20 {
-        if !ctrl { return false; }
+        // without the ring, a plain Space stays the system list's (it picks the focused one; a picture opens in photoview)
+        if !ctrl && !CUE.get() { return false; }
         let Some(i) = cur else { return false };
         set_state(i, LVIS_SELECTED, if is_sel(i) { 0 } else { LVIS_SELECTED });
         put(lv(), LVM_SETSELECTIONMARK, 0, i as isize);
         CUE.set(true);
+        SPACE_DONE.set(true);
         invalidate();
         return true;
     }
+    if rows && !ctrl { return false; }
     let (cols, step) = if rows { (1, row_h()) } else { let g = grid(); (g.cols as isize, g.ch) };
     let page = ((client().bottom - head_h()) / step).max(1) as isize * cols;
     let c = cur.unwrap_or(0) as isize;
@@ -1423,6 +1428,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         // type-to-filter, Enter); this list follows with a glide. In the grid views the arrows are handled here.
         WM_KEYDOWN | WM_KEYUP | WM_CHAR => {
             if m == WM_KEYDOWN && nav_key(wp as u32) { return 0; }
+            if m == WM_CHAR && wp == 0x20 && SPACE_DONE.replace(false) { return 0; }
             if m == WM_KEYDOWN && !matches!(wp, 0x10..=0x12) { CUE.set(false); } // any other key: the ring goes (Shift / Ctrl / Alt alone keep it)
             let before = focused();
             SendMessageW(lv(), m, wp, lp);
