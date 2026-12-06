@@ -1,0 +1,30 @@
+# Any file, shortcut or folder can be bookmarked from the file menu, not only the folder shown (Ctrl+D, the star).
+# The side pane shows a file by its full name, with no chevron: only folders open in the tree.
+
+test "Nothing is bookmarked at first"
+folder sub/ a.txt b.lnk
+check marks == ""
+
+test "A file is bookmarked by its full name, without a chevron"
+key end
+check picked == b.lnk
+mark
+check marks == b.lnk
+
+test "A folder is bookmarked with a chevron, after the file"
+key home
+check picked == sub
+mark
+check marks == "b.lnk, sub/"
+
+test "Several at once: only those not yet bookmarked are added"
+key ctrl+a
+mark
+check marks == "b.lnk, sub/, a.txt"
+
+test "When all picked ones are bookmarked, the menu takes them out"
+key home
+key shift+down
+check picked == "sub, a.txt"
+mark
+check marks == b.lnk

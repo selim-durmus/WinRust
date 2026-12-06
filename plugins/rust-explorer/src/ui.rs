@@ -1831,6 +1831,7 @@ thread_local! {
     static NAV: RefCell<Vec<NavItem>> = const { RefCell::new(Vec::new()) };
     static FIXED: RefCell<Vec<NavItem>> = const { RefCell::new(Vec::new()) }; // drives and places: read once
     static SHINFO: RefCell<HashMap<PathBuf, (i32, String)>> = RefCell::new(HashMap::new());
+    static NAVDIRS: RefCell<HashMap<PathBuf, bool>> = RefCell::new(HashMap::new()); // bookmark is a folder: asked once
     static NAVWND: Cell<isize> = const { Cell::new(0) };
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
     static NAVTOP: Cell<i32> = const { Cell::new(0) }; // scrolled by this many pixels
@@ -1857,6 +1858,21 @@ fn shell_info(p: &Path, real: bool) -> (i32, String) {
     let v = (if ok { fi.iIcon } else { -1 }, name);
     SHINFO.with_borrow_mut(|m| m.insert(p.to_path_buf(), v.clone()));
     v
+}
+
+/// Is bookmark `p` a folder (or a drive)? Asked once per path: a bookmark on a share that is down would stall every
+/// rebuild of the pane. One that is gone counts as a folder when it has no extension, as `shell_info` guesses.
+fn nav_is_dir(p: &Path) -> bool {
+    if let Some(v) = NAVDIRS.with_borrow(|m| m.get(p).copied()) { return v; }
+    let v = match fs::metadata(p) { Ok(m) => m.is_dir(), Err(_) => p.extension().is_none() };
+    NAVDIRS.with_borrow_mut(|m| m.insert(p.to_path_buf(), v));
+    v
+}
+
+/// The side pane's bookmark rows (the top level), for the test mode: a folder that opens in the tree ends in "/".
+pub fn nav_marks() -> Vec<String> {
+    NAV.with_borrow(|n| n.iter().filter(|x| x.sec == SEC_MARKS && !x.head && x.depth == 0 && !x.path.as_os_str().is_empty())
+        .map(|x| if x.kids { format!("{}/", x.title) } else { x.title.clone() }).collect())
 }
 
 pub fn nav_init(h: HWND) {
@@ -1914,8 +1930,12 @@ pub fn nav_rebuild() {
         let mine = |list: &[PathBuf]| list.iter().map(|x| {
             // recent files may be on a slow or gone disk: asked by kind; folders and bookmarks for real
             let real = sec == SEC_MARKS || x.extension().is_none();
-            let (icon, title) = shell_info(x, real);
-            NavItem { title, path: x.clone(), icon, sec, kids: sec == SEC_MARKS, ..Default::default() }
+            let (icon, mut title) = shell_info(x, real);
+            // a bookmarked file or shortcut: its full name, as the list shows it (the shell's name may drop the
+            // extension), and no chevron (only folders open in the tree)
+            let folder = sec == SEC_MARKS && nav_is_dir(x);
+            if sec == SEC_MARKS && !folder { if let Some(n) = x.file_name() { title = n.to_string_lossy().into_owned(); } }
+            NavItem { title, path: x.clone(), icon, sec, kids: folder, ..Default::default() }
         }).collect::<Vec<_>>();
         match sec {
             SEC_RECENT => v.extend(mine(&recent)),

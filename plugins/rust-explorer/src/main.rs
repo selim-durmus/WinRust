@@ -14,7 +14,8 @@
 // the whole PC through the rust-search service.
 // Zip files open as folders, through Windows' own compressed-folder handler (zip.rs): files inside open through the shell,
 // copy / drag out and drops in work; a zip inside a zip is shown from a copy unpacked to %TEMP%, as Explorer does.
-// Side pane: recents, bookmarks (Ctrl+D or the star), drives, places; the last tabs come back at start (prefs.rs).
+// Side pane: recents, bookmarks (Ctrl+D or the star for the folder, the file menu for any file, shortcut or folder),
+// drives, places; the last tabs come back at start (prefs.rs).
 // Settings: the gear (or Ctrl+,) opens a page with the options (opts.rs).
 // shortcuts: icons are extension-based (exe/lnk/ico/url/scr per file) and synchronous (thumbnails: one background thread,
 // 96px, no disk cache), silent rename errors, "? " search blocks the UI while it waits for the service, the service pipe
@@ -754,9 +755,14 @@ fn forget_recent(p: Option<&Path>) {
 pub fn marked(p: &Path) -> bool { MARKS.with_borrow(|m| m.iter().any(|x| prefs::same(x, p))) }
 
 /// Bookmarks `p`, or removes it when it already is one (Ctrl+D, the star).
-fn toggle_mark(h: HWND, p: PathBuf) {
+fn toggle_mark(h: HWND, p: PathBuf) { mark_paths(h, &[p]) }
+
+/// Bookmarks `paths` (files, shortcuts and folders alike), or takes them out when every one already is one (the file
+/// menu's Bookmark / Remove bookmark).
+fn mark_paths(h: HWND, paths: &[PathBuf]) {
     let mut m = prefs::read_paths("bookmarks.txt");
-    match m.iter().position(|x| prefs::same(x, &p)) { Some(i) => { m.remove(i); } None => m.push(p) }
+    if paths.iter().all(|p| m.iter().any(|x| prefs::same(x, p))) { m.retain(|x| !paths.iter().any(|p| prefs::same(x, p))); }
+    else { for p in paths { if !m.iter().any(|x| prefs::same(x, p)) { m.push(p.clone()); } } }
     prefs::write_paths("bookmarks.txt", &m);
     MARKS.set(m);
     ui::nav_rebuild();
@@ -859,6 +865,7 @@ fn menu_choice(h: HWND, c: sh::Choice, paths: &[PathBuf]) {
         sh::Choice::PinStart => paths.iter().for_each(|p| bar_pin(0x5753_5450, "--pin-start", p)),
         sh::Choice::PinBar => paths.iter().for_each(|p| bar_pin(0x5753_5442, "--pin-bar", p)),
         sh::Choice::Locks => unsafe { inuse::show(h, paths) },
+        sh::Choice::Mark => mark_paths(h, paths),
         sh::Choice::Done => {}
     }
 }
@@ -1613,10 +1620,11 @@ mod sh {
 
     /// What a menu choice leaves to the window (the shell did everything else).
     #[derive(PartialEq, Clone, Copy)]
-    pub enum Choice { Done, Rename, Delete, PinStart, PinBar, Locks }
+    pub enum Choice { Done, Rename, Delete, PinStart, PinBar, Locks, Mark }
     const MY_START: u32 = 0x9001;
     const MY_BAR: u32 = 0x9002;
     const MY_LOCKS: u32 = 0x9004;
+    const MY_MARK: u32 = 0x9005;
 
     /// Forwards owner-draw / init-popup menu messages so submenus like "Send to" get filled in.
     pub fn menu_msg(m: u32, wp: usize, lp: isize) -> bool {
@@ -1653,7 +1661,10 @@ mod sh {
             // the shell's items; Properties comes last, under them (stray separators are dropped by the menu)
             use crate::menu::Item;
             let props = items.iter().position(|i| i.sub.is_empty() && !i.sep && verb(i.id) == "properties").map(|i| items.remove(i));
-            items.extend([Item::sep(), Item::new(MY_START, "\u{E718}", "Pin to Start", ""), Item::new(MY_BAR, "\u{E718}", "Pin to taskbar", "")]);
+            // the bookmark: any file, shortcut or folder, shown in the side pane (all already there: taken out again)
+            let all = paths.iter().all(|p| crate::marked(p));
+            items.extend([Item::sep(), Item::new(MY_MARK, if all { "\u{E735}" } else { "\u{E734}" }, if all { "Remove bookmark" } else { "Bookmark" }, "")]);
+            items.extend([Item::new(MY_START, "\u{E718}", "Pin to Start", ""), Item::new(MY_BAR, "\u{E718}", "Pin to taskbar", "")]);
             items.push(Item::new(MY_LOCKS, "\u{E72E}", "What's using this?", "")); // which programs have it open (inuse.rs)
             if let Some(p) = props { items.extend([Item::sep(), p]); }
             let mut pt = POINT::default();
@@ -1661,7 +1672,7 @@ mod sh {
             let id = crate::menu::track(h as _, items, (pt.x, pt.y));
             let mut rename = Choice::Done;
             if id >= MY_START {
-                rename = match id { MY_START => Choice::PinStart, MY_BAR => Choice::PinBar, MY_LOCKS => Choice::Locks, _ => Choice::Done };
+                rename = match id { MY_START => Choice::PinStart, MY_BAR => Choice::PinBar, MY_LOCKS => Choice::Locks, MY_MARK => Choice::Mark, _ => Choice::Done };
             } else if id > 0 {
                 if verb(id) == "rename" {
                     rename = Choice::Rename; // renaming happens in our list, not through the shell

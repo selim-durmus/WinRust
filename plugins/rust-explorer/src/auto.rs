@@ -11,6 +11,7 @@
 //!                            folder listed again
 //!   copyto <folder>          the picked items dropped into <folder> (under the newest test folder; made if missing; a zip too),
 //!                            as a drag or Ctrl+C, Ctrl+V would
+//!   mark                     the picked items bookmarked, or taken out when all already are (the file menu's Bookmark)
 //!   open <path>              shows that folder (a zip, or a folder inside one, too); relative to the newest test folder
 //!   view details|tree|list|icons
 //!   key <keys> [times]       e.g. `key ctrl+shift+right 2`: ctrl, shift, alt and one key name (a..z, 0..9, f1..f12,
@@ -23,7 +24,8 @@
 //!   wait <ms>
 //! Fields: dir, view, names (what the list shows, in order), count, focus (the focused item), picked (the selected
 //! items), ring (yes when the focus ring shows), filter, status, tabs, tab (the active one, from 1), typing (where the
-//! keys go: list, filter, address, other, none).
+//! keys go: list, filter, address, other, none), marks (the side pane's bookmarks; a folder that opens in the tree ends
+//! in "/").
 //!
 //! Before each step the window settles: every message handled, the folder listed and animations over (3 s at most).
 //! The window keeps the keyboard focus as a window in front would (Windows takes it from a window that is not in front;
@@ -241,6 +243,14 @@ unsafe fn run_line(r: &mut Run, line: &str) -> Result<(), String> {
             reload(r.h);
             Ok(())
         }
+        "mark" => {
+            // the picked items bookmarked (or taken out again), as the file menu's Bookmark does
+            let (dir, rows) = ST.with_borrow(|st| (st.dir.clone(), st.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()));
+            let picked: Vec<PathBuf> = glist::probe().1.into_iter().filter_map(|i| rows.get(i)).map(|n| dir.join(n)).collect();
+            if picked.is_empty() { return Err("nothing picked".into()); }
+            mark_paths(r.h, &picked);
+            Ok(())
+        }
         "copyto" => {
             // the picked items dropped into a folder (relative to the newest test folder), as a drag or Ctrl+C, Ctrl+V does
             let to = base().join(format!("f{}", r.folders)).join(rest.trim_matches('"'));
@@ -310,7 +320,7 @@ unsafe fn run_line(r: &mut Run, line: &str) -> Result<(), String> {
     }
 }
 
-const FIELDS: [&str; 12] = ["dir", "view", "names", "count", "focus", "picked", "ring", "filter", "status", "tabs", "tab", "typing"];
+const FIELDS: [&str; 13] = ["dir", "view", "names", "count", "focus", "picked", "ring", "filter", "status", "tabs", "tab", "typing", "marks"];
 
 /// What the window shows now, by a field's name.
 fn field(name: &str) -> Option<String> {
@@ -329,6 +339,7 @@ fn field(name: &str) -> Option<String> {
         "status" => status_text(),
         "tabs" => tabs.to_string(),
         "tab" => (active + 1).to_string(),
+        "marks" => ui::nav_marks().join(", "),
         "typing" => {
             let f = unsafe { GetFocus() };
             if f.is_null() { "none" } else if f == list || f == glist::hwnd() { "list" } else if f == filter_edit() { "filter" } else if f == edit { "address" } else { "other" }.into()
