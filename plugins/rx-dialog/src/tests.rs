@@ -63,13 +63,17 @@ fn settings_reach_windows_dialog_too() {
         o.SetFileTypes(&spec).unwrap();
         o.SetFileTypeIndex(1).unwrap();
         assert_eq!(o.GetFileTypeIndex().unwrap(), 1);
-        let dir = std::env::temp_dir();
+        // a folder of our own: on CI %TEMP% is a short 8.3 path (RUNNER~1), and the shell answers with the long one
+        let dir = std::env::temp_dir().join(format!("rx-dialog-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         o.SetFolder(&item(&dir, false).unwrap()).unwrap();
         let p = o.as_raw() as *const Dlg;
         let st = (*p).c.st.borrow();
         assert_eq!(st.types, [("Text".to_string(), "*.txt".to_string())]);
         assert_eq!(st.name.as_deref(), Some("x.txt"));
-        assert!(st.folder.as_deref().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\'))), "{:?}", st.folder);
+        assert_eq!(st.folder.as_deref().and_then(Path::file_name), dir.file_name(), "{:?}", st.folder);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
