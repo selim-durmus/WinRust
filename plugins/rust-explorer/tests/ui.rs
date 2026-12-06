@@ -22,6 +22,7 @@ fn ui_scripts() {
         println!("== {name}\n{stdout}");
         let missing: Vec<&&str> = expect.iter().filter(|e| !stdout.contains(**e)).collect();
         if !missing.is_empty() { println!("   missing from the output: {missing:?}"); }
+        if !out.status.success() { println!("   exit code {:?}", out.status.code()); }
         if !out.status.success() || !missing.is_empty() { failed.push(name); }
     }
     assert!(failed.is_empty(), "failed: {}", failed.join(", "));

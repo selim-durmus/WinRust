@@ -12,7 +12,7 @@ English | [Русский](README.ru.md)
 
 ## Install
 
-1. Download `WinRust.exe` from the [latest release](https://github.com/Lemxy/WinRust/releases/latest) (Windows 10/11, x64).
+1. Download `WinRust.exe` from the [latest release](https://github.com/selim-durmus/WinRust/releases/latest) (Windows 10/11, x64).
 2. Run it as administrator.
 3. Tick the components you want (all are ticked by default) and press **Install WinRust**. They are installed in the right order; one that fails or is skipped does not stop the others, the window lists what went wrong.
 

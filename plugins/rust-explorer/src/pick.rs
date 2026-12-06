@@ -499,7 +499,10 @@ unsafe fn leave() {
     let owner = PICK.with_borrow(|p| p.owner) as HWND;
     if !owner.is_null() && IsWindow(owner) != 0 { SetForegroundWindow(owner); }
     ShowWindow(main_wnd(), SW_HIDE);
-    std::process::exit(0);
+    // the answer is out (flushed): ended at once, with no DLL's shutdown code run. process::exit from inside a key
+    // handler, with the GPU list still alive, ended with a failure code on CI's machine without a GPU
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    TerminateProcess(GetCurrentProcess(), 0);
 }
 
 /// The window's place: over the program's window (centered, kept on its screen), else the default.
