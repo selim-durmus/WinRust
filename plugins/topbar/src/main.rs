@@ -21,6 +21,7 @@ mod clip;
 mod edit;
 mod fly;
 mod quick;
+mod thumbs;
 mod winset;
 use windows::{
     Win32::{
@@ -1465,6 +1466,7 @@ fn refresh_buttons() {
     unsafe {
         let mut wins: Vec<HWND> = Vec::new();
         EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM);
+        thumbs::seen(&wins);
         let info: Vec<(HWND, String, String)> = wins.into_iter().map(|w| (w, exe_of(w), win_aumid(w))).collect();
         let old = SLOTS.take();
         let assign = || -> (Vec<Vec<HWND>>, Vec<HWND>) {
@@ -3295,6 +3297,18 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     (*info).rc = RECT { left: x, top, right: x + l.bw, bottom: top + bar_h() - sc(8) };
 }
 
+/// Shows the previews of app button `h`'s windows above it. false = it has none (not an app button, or a pin not running).
+unsafe fn show_thumbs(hwnd: HWND, h: i32) -> bool {
+    let wins = if h >= 1 { BTNS.with_borrow(|b| b.get(h as usize).map(|b| b.wins.clone())).unwrap_or_default() } else { vec![] };
+    if wins.is_empty() {
+        return false;
+    }
+    let l = bar_layout(hwnd);
+    let x = bar_x_w().0 + l.x0 + (h + 1) * (l.bw + l.gap);
+    thumbs::show(h, &wins, RECT { left: x, top: bar_y(), right: x + l.bw, bottom: bar_y() + bar_h() });
+    true
+}
+
 /// Screen x of the middle of a bar element, for its tooltip and menus.
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     bar_x_w().0 + match h {
@@ -3350,7 +3364,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             KillTimer(hwnd, 2);
             let h = HOT.get();
             if h != NONE && !fly::any_open() {
-                show_tip(tip_text(h), tip_cx(&bar_layout(hwnd), h));
+                // an open app's button shows its windows' previews; anything else (a pin not running too) a text tip
+                if !show_thumbs(hwnd, h) {
+                    thumbs::hide();
+                    show_tip(tip_text(h), tip_cx(&bar_layout(hwnd), h));
+                }
             }
         }
         WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
@@ -3471,7 +3489,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             TrackMouseEvent(&mut tme);
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
-                if h != NONE {
+                // previews already up: another app's button switches to its own at once (as on Windows); a gap between
+                // buttons keeps them for a moment (thumbs hides them once the pointer stays away)
+                if thumbs::open_for() >= 0 && h != NONE && !show_thumbs(hwnd, h) {
+                    thumbs::hide();
+                }
+                if h != NONE && thumbs::open_for() < 0 {
                     SetTimer(hwnd, 2, 450, None);
                 }
                 InvalidateRect(hwnd, null(), 0);
@@ -3496,6 +3519,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let x = (lp & 0xffff) as i16 as i32;
             let h = hit(hwnd, x);
             hide_tip(hwnd);
+            thumbs::hide();
             if h != NONE {
                 press(h);
             }
@@ -3652,6 +3676,7 @@ fn main() {
         let tipc = wide("topbar_tip");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: hi, lpszClassName: tipc.as_ptr(), ..zeroed() });
         TIPWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, tipc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        thumbs::init(hi);
         let swc = wide("topbar_alttab");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(sw_proc), hInstance: hi, lpszClassName: swc.as_ptr(), ..zeroed() });
         SWWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, swc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
