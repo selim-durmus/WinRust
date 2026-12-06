@@ -1,0 +1,16 @@
+[package]
+name = "rx-dialog"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# Windows' Open / Save dialog for every program, handed to rust-explorer (see src/lib.rs).
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62"
+
+[dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_UI_Controls_Dialogs"] }

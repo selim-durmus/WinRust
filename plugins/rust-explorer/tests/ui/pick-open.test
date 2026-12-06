@@ -1,0 +1,12 @@
+# args: --pick open --multi
+# expect: rx-pick ok
+# expect: \a.txt
+# expect: \b.txt
+# Pick mode, the Open dialog of another program (src/pick.rs): Enter on a file picks it with the others picked.
+
+test "Two files picked, Enter on one: both are the answer"
+folder a.txt b.txt sub/
+key down 2
+key shift+down
+check picked == "a.txt, b.txt"
+key enter

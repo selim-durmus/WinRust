@@ -1,0 +1,10 @@
+# args: --pick save --name notes --ext md
+# expect: rx-pick ok
+# expect: \report.md
+# Pick mode, the Save dialog: Alt+N goes to the name box; a name without an extension gets the program's default.
+
+test "A name typed in the box is saved with the default extension"
+folder sub/ old.txt
+key alt+n
+type report
+key enter

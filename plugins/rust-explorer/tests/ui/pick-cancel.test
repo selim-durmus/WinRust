@@ -1,0 +1,7 @@
+# args: --pick open
+# expect: rx-pick cancel
+# Pick mode: Esc cancels the dialog.
+
+test "Esc cancels"
+folder a.txt
+key esc

@@ -84,6 +84,14 @@ pub(crate) fn put(src: &Path, dst: &Path) -> Result<(), String> {
     r.map_err(|e| format!("{}: {e}", dst.display()))
 }
 
+/// A file in use (a DLL loaded by programs) deleted when Windows next starts.
+pub(crate) fn delete_at_restart(p: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(w.as_ptr(), std::ptr::null(), windows_sys::Win32::Storage::FileSystem::MOVEFILE_DELAY_UNTIL_REBOOT) } != 0;
+    if ok { log(&format!("{}: in use, deleted at the next restart", p.display())); } else { WARN.lock().unwrap().push(format!("{}: in use, delete it after a restart", p.display())); }
+}
+
 /// Deletes the copies of `dst` that `put` moved aside before (those still locked stay for the next time).
 fn remove_moved_aside(dst: &Path) {
     let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else { return };

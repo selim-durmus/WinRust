@@ -98,7 +98,7 @@ const PLUGINS: &[Plugin] = &[
     },
     Plugin {
         name: "rust-explorer",
-        desc: "A Rust file manager instead of Explorer: folders and drives open in it (Win+E too), and it draws the desktop itself. The regular explorer.exe as the shell is DISABLED. Requires topbar.",
+        desc: "A Rust file manager instead of Explorer: folders and drives open in it (Win+E too), it is the Open / Save dialog of other programs, and it draws the desktop itself. The regular explorer.exe as the shell is DISABLED. Requires topbar.",
         warn: "The REGULAR Explorer will be DISABLED: after install, topbar and rust-explorer provide the taskbar, the desktop and folder windows. Install topbar first, without it there will be no bar. To save RAM the services PcaSvc, InventorySvc, lfsvc (geolocation) and cbdhsvc (Win+V clipboard history) are also disabled, DoSvc is set to manual, and svchost services are merged (fully after a reboot); uninstalling the plugin restores them. If something goes wrong: Ctrl+Alt+Del, Task Manager, Run new task, explorer.exe; then uninstall the plugin.",
         installed: || rx_dir().join("rust-explorer.exe").is_file(),
         actions: Some((rx_install, rx_uninstall)),

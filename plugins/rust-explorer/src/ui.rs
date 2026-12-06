@@ -1992,14 +1992,16 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let top = sc(CHROME_H);
     // the pane runs the full height on the left (its top is part of the title row); tabs and toolbar sit right of it
     let nw = if cw > sc(760) && prefs_now().side_pane { sc(NAV_W) } else { 0 };
-    let h = (ch - top).max(0);
+    let pb = crate::pick::bar_h(); // a dialog's bar under the list (pick.rs)
+    let h = (ch - top - pb).max(0);
     MoveWindow(nav, 0, 0, nw, ch, 1);
     MoveWindow(chrome, nw, 0, cw - nw, top, 1);
     MoveWindow(list, nw, top, cw - nw, h, 1);
     MoveWindow(crate::glist::hwnd(), nw, top, cw - nw, h, 1);
+    crate::pick::place(nw, ch - pb, cw - nw, pb);
     sync_lists();
     fit_columns(list);
-    place_overlays(nw, cw, ch);
+    place_overlays(nw, cw, ch - pb);
     clamp_scroll();
 }
 

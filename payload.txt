@@ -1,4 +1,4 @@
-# The exes embedded into plugin-launcher.exe: <name in payload\> = <where the build puts it>.
+# The exes (and rust-explorer's dialog DLL) embedded into plugin-launcher.exe: <name in payload\> = <where the build puts it>.
 # The one list for build.rs (what gets embedded) and scripts\build-plugins.ps1 (what gets copied into payload\).
 rs.exe = plugins/rust-search/target/release/rs.exe
 rs-launcher.exe = plugins/rust-search/target/release/rs-launcher.exe
@@ -7,6 +7,7 @@ rs-du.exe = target/release/rs-du.exe
 topbar.exe = target/release/topbar.exe
 reshell.exe = target/release/reshell.exe
 rust-explorer.exe = target/release/rust-explorer.exe
+rx-dialog.dll = target/release/rx_dialog.dll
 rs-shell.exe = target/release/rs-shell.exe
 wiztree.exe = target/release/wiztree.exe
 photoview.exe = target/release/photoview.exe

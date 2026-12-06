@@ -27,6 +27,7 @@
 //   shortcuts: wallpaper is loaded once (changing it needs a restart), icon labels are always white, no background menu /
 //   drag-to-position / auto-arrange, items from the public desktop can't be renamed.
 // rust-explorer --script <file | -> - the test mode (auto.rs): runs a script of keys and checks in the real window, off the screen.
+// rust-explorer --pick open|folders|save ... - the Open / Save / folder dialog of another program (pick.rs, run by plugins/rx-dialog).
 #![windows_subsystem = "windows"]
 use std::{cell::{Cell, RefCell}, env, fs, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed}, mpsc}, time::Duration};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{BLACK_BRUSH, GetStockObject, InvalidateRect}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT}, Shell::*, WindowsAndMessaging::*}};
@@ -38,6 +39,7 @@ mod inuse; // our own "File in use" window: which program has it open, end it, t
 mod locks; // who has a file or folder open (Restart Manager + the system's handle table), ending them
 mod menu; // our own right-click menu
 mod opts; // the settings page
+mod pick; // pick mode: the Open / Save / folder dialog of other programs (plugins/rx-dialog)
 mod prefs; // settings, session, recents and bookmarks on disk
 mod shwin; // a folder window to the shell, like Explorer's: "Show in folder" of other programs selects the item
 mod sizes; // what is inside each folder, counted in the background
@@ -361,7 +363,8 @@ fn commit(h: HWND, dir: PathBuf, rows: Vec<Row>, record: bool) {
             keep = vec![first.as_os_str().to_string_lossy().into_owned()];
         }
     }
-    if !desk() { unsafe { SetWindowTextW(h, w(&dir.to_string_lossy()).as_ptr()) }; }
+    if !desk() && !pick::on() { unsafe { SetWindowTextW(h, w(&dir.to_string_lossy()).as_ptr()) }; } // a dialog keeps the program's title
+    let rows = if pick::on() { rows.into_iter().filter(|r| pick::keep(&r.name, r.dir)).collect() } else { rows }; // a dialog: folders and the chosen type
     let (tab, edit, active) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
         st.dir = dir.clone();
@@ -387,7 +390,7 @@ fn commit(h: HWND, dir: PathBuf, rows: Vec<Row>, record: bool) {
         thumbs::clear(); // the pictures of the folder left behind
         filter_clear();
         watch(h, &dir);
-        shwin::navigated(h, &dir);
+        if !pick::on() { shwin::navigated(h, &dir); } // a dialog is no folder window of the shell's
         remember(dir.clone());
         save_session();
     }
@@ -798,6 +801,7 @@ fn sort_click(h: HWND, c: usize) {
 fn open_row(h: HWND, i: usize) {
     let hit = ST.with_borrow(|st| st.rows.get(i).map(|r| (st.dir.join(&r.name), r.dir)));
     let Some((p, is_dir)) = hit else { return };
+    if pick::on() && !is_dir { unsafe { pick::file_chosen(&p) }; return; } // a dialog: a file (a zip too) is picked
     let p = if zip::nested(&p) { let Some(t) = zip::unpack(h as isize, &p) else { return }; t } else { p }; // shown from a copy
     let is_dir = is_dir || zip::is_zip(&p);
     if is_dir && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
@@ -806,6 +810,7 @@ fn open_row(h: HWND, i: usize) {
 }
 
 fn open_file(p: &Path) {
+    if pick::on() { unsafe { pick::file_chosen(p) }; return; } // a dialog: a recent file is picked
     if zip::inside(p) { zip::open(p); return; } // unpacked by the shell first; no recent place (it opens from a temporary copy)
     remember(p.to_path_buf());
     if let Some(exe) = tool("photoview").filter(|_| is_pic(p)) { let _ = std::process::Command::new(exe).arg(p).spawn(); }
@@ -2116,7 +2121,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
                     // what was remembered, before the first listing (sorting and hidden files depend on it)
                     let p = prefs::load();
-                    SHOW_HIDDEN.store(p.hidden, Relaxed);
+                    SHOW_HIDDEN.store(p.hidden || pick::show_hidden(), Relaxed);
                     FOLDERS_FIRST.store(p.folders_first, Relaxed);
                     SORT_COL.store(p.sort_col, Relaxed);
                     SORT_ASC.store(p.sort_asc, Relaxed);
@@ -2136,6 +2141,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     FILT.with_borrow_mut(|f| f.edit = fe as isize);
                     filter_cue();
                     ui::nav_rebuild();
+                    if pick::on() { pick::create(h); }
                 }
                 let view = if desk() { LVS_ICON } else { LVS_REPORT };
                 let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
@@ -2175,6 +2181,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let home = env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from);
                 let (tabs, active) = if desk() {
                     (vec![sh::desktop_dirs().into_iter().next().unwrap_or_default()], 0)
+                } else if pick::on() {
+                    (vec![pick::start_dir().unwrap_or_else(|| if auto::on() { auto::start_dir() } else { home.clone() })], 0)
                 } else if auto::on() {
                     (vec![auto::start_dir()], 0)
                 } else if let Some(a) = env::args().nth(1) {
@@ -2327,7 +2335,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 if p.y < ui::sc(ui::TAB_H) { HTCAPTION as isize } else { r }
             }
+            pick::WM_PICKSEL => { pick::sync_box(); 0 }
             WM_DESTROY if !desk() => {
+                pick::closed(); // a dialog closed without an answer: the program hears "cancel"
                 shwin::gone(); // out of the shell's list while COM still works (see shwin::REG)
                 save_session();
                 CRAWL.with_borrow(|c| if let Some(c) = c { c.stop() });
@@ -2363,6 +2373,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if f < 0 || f >= n as isize { it.state = LVIS_SELECTED | LVIS_FOCUSED; put(list, LVM_SETITEMSTATE, n - 1, &it as *const _ as isize); }
                         }
                         ui::status_dirty(h); // selection count in the status line
+                        pick::selection_changed(h); // a dialog: the name box follows
                     }
                     LVN_GETDISPINFOW => {
                         let it = &mut (*(lp as *mut NMLVDISPINFOW)).item;
@@ -2454,6 +2465,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x2E if !paths.is_empty() => { let _ = sh::fileop(h, if shift { sh::Op::Purge } else { sh::Op::Delete }, &paths, &dir); } // Shift+Del: for good
                             0x5A if ctrl => { if !sh::undo(h) { return 0; } } // Ctrl+Z: the last copy / move / delete / rename / new item back
                             0x41 if ctrl => { select_all(list); return 0; } // Ctrl+A
+                            0x1B if pick::on() => { pick::cancel(); return 0; } // a dialog: Esc cancels it
                             0x1B => { // Esc: nothing selected
                                 put(list, LVM_SETITEMSTATE, usize::MAX, &LVITEMW { stateMask: LVIS_SELECTED, ..std::mem::zeroed() } as *const _ as isize);
                                 return 0;
@@ -2572,6 +2584,7 @@ fn main() {
     // started as admin from the "File in use" window to end a program or stop a service: do it and quit
     if let Some(code) = locks::helper() { std::process::exit(code); }
     let script = auto::script_arg(); // rust-explorer --script <file | ->: the test mode
+    let picking = pick::init(); // rust-explorer --pick ...: another program's Open / Save dialog
     // a panic ends the window (it happens inside a window procedure); what it was is kept in %TEMP%\rx-panic.log
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write;
@@ -2599,6 +2612,7 @@ fn main() {
         RegisterClassW(&WNDCLASSW { style: 0x0002_0000, lpfnWndProc: Some(menu::proc), hInstance: inst, lpszClassName: w(menu::CLASS).as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(opts::proc), hInstance: inst, lpszClassName: w(opts::CLASS).as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(inuse::proc), hInstance: inst, lpszClassName: w(inuse::CLASS).as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(pick::proc), hInstance: inst, lpszClassName: w(pick::CLASS).as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         for (name, f) in [("RxFilter", ui::filter_bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), ("RxStatus", ui::status_bar_proc), ("RxZoomPop", ui::zoom_pop_proc)] {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(f), hInstance: inst, lpszClassName: w(name).as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         }
@@ -2621,7 +2635,17 @@ fn main() {
             let main = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, 0, ww, wh, 0 as _, 0 as _, inst, ptr::null());
             SetWindowPos(main, ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(main, SW_SHOWNOACTIVATE);
+            if picking { pick::first_focus(); }
             auto::start(main, lines);
+        } else if picking {
+            // another program's dialog: over its window, owned by it (it stays below and is disabled until the answer)
+            let (ww, wh) = (ui::sc(1000), ui::sc(660));
+            let (x, y, owner) = pick::window_rect(ww, wh).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, ptr::null_mut()));
+            let main = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, ww, wh, owner, 0 as _, inst, ptr::null());
+            SetWindowPos(main, ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(main, SW_SHOW);
+            SetForegroundWindow(main);
+            pick::first_focus();
         } else {
             let main = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
             // measure the frame again now that WM_NCCALCSIZE takes the title bar away
@@ -2648,6 +2672,12 @@ fn main() {
 unsafe fn pump(msg: &MSG) {
     unsafe {
         {
+            // a dialog: Ctrl+Enter in the list is its pick button (Enter opens a folder, as always)
+            if pick::on() && msg.message == WM_KEYDOWN && msg.wParam == 0x0D && GetKeyState(VK_CONTROL as i32) < 0 {
+                let list = ST.with(|c| c.try_borrow().map(|s| s.list).unwrap_or(ptr::null_mut()));
+                if msg.hwnd == list || msg.hwnd == glist::hwnd() { pick::go(GetAncestor(msg.hwnd, GA_ROOT)); return; }
+            }
+            if pick::on() && msg.message == WM_SYSKEYDOWN && msg.wParam == 0x4E { pick::focus_name(); return; } // Alt+N: the name box, as in Windows' dialog
             // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
             if msg.message == WM_SYSKEYDOWN && !desk() {
                 let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, _ => 0 };

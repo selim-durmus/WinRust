@@ -1,5 +1,7 @@
 //! Runs every script in tests/ui in the real window (`rust-explorer --script`, see src/auto.rs): each one in a fresh
 //! process, off the screen. Needs a desktop session (a normal login or the CI runner's).
+//! A script may start with `# args: ...` lines (more arguments for rust-explorer, split at spaces: pick mode's) and
+//! `# expect: ...` lines (text its output must contain: pick mode's answer).
 use std::{fs, path::Path, process::Command};
 
 #[test]
@@ -11,10 +13,16 @@ fn ui_scripts() {
     assert!(!scripts.is_empty(), "no scripts in {}", dir.display());
     let mut failed = vec![];
     for s in &scripts {
-        let out = Command::new(exe).arg("--script").arg(s).output().unwrap();
+        let text = fs::read_to_string(s).unwrap();
+        let args: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# args:")).flat_map(str::split_whitespace).collect();
+        let expect: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# expect:")).map(str::trim).collect();
+        let out = Command::new(exe).args(&args).arg("--script").arg(s).output().unwrap();
         let name = s.file_name().unwrap().to_string_lossy().into_owned();
-        println!("== {name}\n{}", String::from_utf8_lossy(&out.stdout));
-        if !out.status.success() { failed.push(name); }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("== {name}\n{stdout}");
+        let missing: Vec<&&str> = expect.iter().filter(|e| !stdout.contains(**e)).collect();
+        if !missing.is_empty() { println!("   missing from the output: {missing:?}"); }
+        if !out.status.success() || !missing.is_empty() { failed.push(name); }
     }
     assert!(failed.is_empty(), "failed: {}", failed.join(", "));
 }

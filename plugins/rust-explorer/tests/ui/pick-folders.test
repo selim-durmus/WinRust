@@ -1,0 +1,12 @@
+# args: --pick folders
+# expect: rx-pick ok
+# expect: \sub
+# Pick mode for a folder: only folders are listed, Enter opens one, Ctrl+Enter picks it.
+
+test "Only folders are listed"
+folder sub/ other/ f.txt
+check names == "other, sub"
+
+test "Ctrl+Enter picks the folder picked in the list"
+key end
+key ctrl+enter
