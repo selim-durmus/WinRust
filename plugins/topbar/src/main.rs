@@ -3309,6 +3309,144 @@ unsafe fn show_thumbs(hwnd: HWND, h: i32) -> bool {
     true
 }
 
+// ---------- a file dragged over the bar ----------
+// As on the Windows taskbar: something dragged from another app (a file, text, a picture) and held over an open app's button
+// brings that app's window to the front, or shows its windows' previews when it has several; held over a preview, that
+// window comes forward. The drop itself then goes into the window. The bar runs elevated, so OLE never tells it about a
+// drag from a normal app (UIPI); instead it looks: while an OLE drag runs, the thread that started it holds the mouse
+// capture with ole32's CLIPBRDWNDCLASS window (checked against a real DoDragDrop).
+
+const DRAG_DWELL: u64 = 500; // ms held on a button or a preview before it acts
+
+thread_local! {
+    static DRAG_ON: Cell<bool> = const { Cell::new(false) }; // a drag was seen over the bar and the button is still down
+    // button under the pointer, since when, whether it acted; preview card's window under the pointer, since when
+    static DRAG_AT: Cell<(i32, u64, bool, HWND, u64)> = const { Cell::new((NONE, 0, false, null_mut(), 0)) };
+}
+
+/// True while the foreground app runs an OLE drag (its drag loop holds the capture with ole32's own window).
+unsafe fn ole_drag() -> bool {
+    let mut g: GUITHREADINFO = zeroed();
+    g.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(0, &mut g) == 0 || g.hwndCapture.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(g.hwndCapture, cls.as_mut_ptr(), 32).max(0) as usize;
+    String::from_utf16_lossy(&cls[..n]) == "CLIPBRDWNDCLASS"
+}
+
+unsafe fn mouse_held() -> bool {
+    GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+}
+
+unsafe fn in_rect(w: HWND, pt: POINT) -> bool {
+    let mut r: RECT = zeroed();
+    IsWindowVisible(w) != 0 && GetWindowRect(w, &mut r) != 0 && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+/// Every 250 ms (with the fullscreen watch): a drag that reaches the bar starts the quick drag watch.
+unsafe fn drag_watch(hwnd: HWND) {
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    if DRAG_ON.get() {
+        if !mouse_held() {
+            DRAG_ON.set(false);
+        } else if in_rect(hwnd, pt) {
+            SetTimer(hwnd, 9, 50, None); // the same drag came back (a window it raised is in front now, so ole_drag() says no)
+        }
+        return;
+    }
+    if BDRAG.get().0 < 1 && in_rect(hwnd, pt) && mouse_held() && ole_drag() {
+        DRAG_ON.set(true);
+        DRAG_AT.set((NONE, 0, false, null_mut(), 0));
+        hide_tip(hwnd);
+        KillTimer(hwnd, 2);
+        SetTimer(hwnd, 9, 50, None);
+        drag_tick(hwnd);
+    }
+}
+
+/// Every 50 ms while a drag is over the bar or its previews.
+unsafe fn drag_tick(hwnd: HWND) {
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    let (mut btn, mut since, mut done, mut card, mut card_since) = DRAG_AT.get();
+    let now = now_ms();
+    let on_bar = in_rect(hwnd, pt);
+    let on_pop = !on_bar && thumbs::contains(pt);
+    if !mouse_held() || (!on_bar && thumbs::open_for() < 0) {
+        // dropped, or dragged away (open previews keep the watch: they hide themselves once the pointer stays off them)
+        KillTimer(hwnd, 9);
+        if !mouse_held() {
+            DRAG_ON.set(false);
+        }
+        thumbs::drag_over(None);
+        if HOT.replace(NONE) != NONE {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        DRAG_AT.set((NONE, 0, false, null_mut(), 0));
+        return;
+    }
+    if on_bar {
+        let mut r: RECT = zeroed();
+        GetWindowRect(hwnd, &mut r);
+        let h = hit(hwnd, pt.x - r.left);
+        if h != btn {
+            (btn, since, done) = (h, now, false);
+            if HOT.replace(h) != h {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            // previews already up: another app's button switches to its own at once, as with the pointer alone
+            if thumbs::open_for() >= 0 && h >= 1 && h != thumbs::open_for() && show_thumbs(hwnd, h) {
+                done = true;
+            }
+        }
+        if !done && h >= 1 && now - since >= DRAG_DWELL {
+            done = true;
+            let wins = BTNS.with_borrow(|b| b.get(h as usize).map(|b| b.wins.clone())).unwrap_or_default();
+            match wins.len() {
+                0 => {}
+                1 => {
+                    thumbs::hide();
+                    drag_raise(wins[0]);
+                }
+                _ => {
+                    show_thumbs(hwnd, h);
+                }
+            }
+        }
+        card = null_mut();
+        thumbs::drag_over(None);
+    } else {
+        if HOT.replace(NONE) != NONE {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        btn = NONE;
+        let w = thumbs::drag_over(on_pop.then_some(pt));
+        if w != card {
+            (card, card_since) = (w, now);
+        }
+        if !card.is_null() && now - card_since >= DRAG_DWELL {
+            thumbs::hide();
+            drag_raise(card);
+            card = null_mut();
+        }
+    }
+    DRAG_AT.set((btn, since, done, card, card_since));
+}
+
+/// Brings `w` forward in the middle of another app's drag, without touching that app's input (its drag loop holds the
+/// capture): a plain foreground request first, then the Alt+Tab way.
+unsafe fn drag_raise(w: HWND) {
+    if IsIconic(w) != 0 {
+        ShowWindow(w, SW_RESTORE);
+    }
+    if SetForegroundWindow(w) == 0 || GetForegroundWindow() != w {
+        SwitchToThisWindow(w, 1);
+    }
+}
+
 /// Screen x of the middle of a bar element, for its tooltip and menus.
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     bar_x_w().0 + match h {
@@ -3372,7 +3510,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
-        WM_TIMER if wp == 3 => fs_update(hwnd),
+        WM_TIMER if wp == 3 => {
+            fs_update(hwnd);
+            drag_watch(hwnd);
+        }
+        WM_TIMER if wp == 9 => drag_tick(hwnd),
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
             let (tid, before) = LANG_TRY.get();

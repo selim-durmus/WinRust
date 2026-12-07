@@ -245,6 +245,31 @@ unsafe fn tick(hw: HWND) {
     }
 }
 
+/// Whether screen point `pt` is on the popup.
+pub unsafe fn contains(pt: POINT) -> bool {
+    let mut r: RECT = zeroed();
+    BTN.get() >= 0 && GetWindowRect(WND.get(), &mut r) != 0 && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+/// A drag from another app over the popup (it gets no mouse messages then): lights the card under screen point `pt` and
+/// returns its window (null when none). None = the drag left the popup.
+pub unsafe fn drag_over(pt: Option<POINT>) -> HWND {
+    let hw = WND.get();
+    let (n, w) = match pt {
+        Some(mut p) if BTN.get() >= 0 => {
+            ScreenToClient(hw, &mut p);
+            AWAY.set(0);
+            let n = hit(p.x, p.y).0;
+            (n, ITEMS.with_borrow(|it| it.get(n as usize).map_or(null_mut(), |i| i.w)))
+        }
+        _ => (-1, null_mut()),
+    };
+    if HOVER.replace((n, false)) != (n, false) {
+        InvalidateRect(hw, null(), 0);
+    }
+    w
+}
+
 /// The card under client point (x, y), and whether the point is on its close button.
 fn hit(x: i32, y: i32) -> (i32, bool) {
     let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
