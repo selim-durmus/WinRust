@@ -724,6 +724,28 @@ fn pages(n: usize) -> usize {
     n.div_ceil(PAGE).max(1)
 }
 
+/// Up / Down in the Start grid of `n` tiles: the tile above or below; past the end of a column, the next
+/// column's top (Down) or the previous column's last tile (Up), so Up / Down alone reach every tile.
+fn grid_step(s: usize, n: usize, down: bool) -> usize {
+    let col = s % COLS;
+    if down {
+        if s + COLS < n {
+            s + COLS
+        } else if col + 1 < COLS.min(n) {
+            col + 1
+        } else {
+            s
+        }
+    } else if s >= COLS {
+        s - COLS
+    } else if col > 0 {
+        let c = col - 1;
+        c + (n - 1 - c) / COLS * COLS
+    } else {
+        s
+    }
+}
+
 /// Moves the Start selection to `s` and turns to its page.
 fn select(s: usize) {
     SEL.set(s);
@@ -1969,15 +1991,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if k == Kind::Start
                 && (wp == VK_DOWN as usize || wp == VK_UP as usize || wp == VK_TAB as usize || ((wp == VK_LEFT as usize || wp == VK_RIGHT as usize) && QUERY.with_borrow(|q| q.is_empty()))) =>
         {
-            // move the tile Enter opens: Up / Down a row, Tab / Shift+Tab one tile, Left / Right too while the search box is
+            // move the tile Enter opens: Up / Down a row (past a column's end, on to the next column), Tab / Shift+Tab one tile, Left / Right too while the search box is
             // empty (with text in it they move the caret); the grid turns to the selected tile's page
             let n = filtered().len();
             if n > 0 {
                 let s = SEL.get().min(n - 1);
                 let back = wp == VK_LEFT as usize || (wp == VK_TAB as usize && GetKeyState(VK_SHIFT as i32) < 0);
                 let s = match wp as u16 {
-                    VK_DOWN => (s + COLS).min(n - 1),
-                    VK_UP => s.saturating_sub(COLS),
+                    VK_DOWN => grid_step(s, n, true),
+                    VK_UP => grid_step(s, n, false),
                     _ if back => s.saturating_sub(1),
                     _ => (s + 1).min(n - 1),
                 };
@@ -2096,7 +2118,27 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 #[cfg(test)]
 mod tests {
-    use super::{flip_layout, score};
+    use super::{flip_layout, grid_step, score};
+
+    #[test]
+    fn grid_up_down_reach_every_tile() {
+        // 7 tiles in 5 columns: 0 1 2 3 4 / 5 6
+        let walk = |down: bool, from: usize| {
+            let mut v = vec![from];
+            loop {
+                let s = grid_step(*v.last().unwrap(), 7, down);
+                if s == *v.last().unwrap() {
+                    return v;
+                }
+                v.push(s);
+            }
+        };
+        assert_eq!(walk(true, 0), [0, 5, 1, 6, 2, 3, 4]);
+        assert_eq!(walk(false, 4), [4, 3, 2, 6, 1, 5, 0]);
+        assert_eq!(grid_step(1, 2, true), 1); // one row: the last tile stays
+        assert_eq!(grid_step(0, 2, true), 1);
+        assert_eq!(grid_step(3, 20, true), 8); // a full grid still goes straight down
+    }
 
     #[test]
     fn layout_flip_both_ways() {
