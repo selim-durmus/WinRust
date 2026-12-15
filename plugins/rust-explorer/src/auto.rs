@@ -18,6 +18,7 @@
 //!                            enter, esc, space, tab, backspace, delete, insert, home, end, pgup, pgdn, left, right, up,
 //!                            down, apps)
 //!   type <text>              characters to where the keys go (in the list they start the filter)
+//!   close                    the window's X (Close from its system menu)
 //!   check <field> == <value> also != and has (contains); a value with spaces goes in "quotes"
 //!   dump                     prints every field
 //!   screenshot [name]        the window as %TEMP%\rx-test\shots\<name>.png
@@ -281,6 +282,7 @@ unsafe fn run_line(r: &mut Run, line: &str) -> Result<(), String> {
             r.held = keys(combo, times)?;
             Ok(())
         }
+        "close" => { PostMessageW(r.h, WM_SYSCOMMAND, SC_CLOSE as usize, 0); Ok(()) }
         "type" => {
             let to = target();
             for u in rest.trim_matches('"').encode_utf16() { PostMessageW(to, WM_CHAR, u as usize, 1); }

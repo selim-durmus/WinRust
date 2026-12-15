@@ -2336,6 +2336,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if p.y < ui::sc(ui::TAB_H) { HTCAPTION as isize } else { r }
             }
             pick::WM_PICKSEL => { pick::sync_box(); 0 }
+            // a dialog closed with X, Alt+F4 or from the taskbar is a Cancel: the program's window is brought forward before
+            // ours goes. Destroyed as usual, ours would hand the activation to its owner, which is still disabled (modal),
+            // so Windows would bring some other app forward and the program would end up behind it
+            WM_CLOSE if pick::on() => { pick::cancel(); 0 }
             WM_DESTROY if !desk() => {
                 pick::closed(); // a dialog closed without an answer: the program hears "cancel"
                 shwin::gone(); // out of the shell's list while COM still works (see shwin::REG)

@@ -1,0 +1,7 @@
+# args: --pick folders
+# expect: rx-pick cancel
+# Pick mode: the window's X cancels the dialog (and brings the program's window forward first).
+
+test "X cancels"
+folder a.txt sub/
+close
