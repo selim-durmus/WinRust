@@ -814,7 +814,16 @@ fn open_file(p: &Path) {
     if zip::inside(p) { zip::open(p); return; } // unpacked by the shell first; no recent place (it opens from a temporary copy)
     remember(p.to_path_buf());
     if let Some(exe) = tool("photoview").filter(|_| is_pic(p)) { let _ = std::process::Command::new(exe).arg(p).spawn(); }
-    else { unsafe { ShellExecuteW(0 as _, ptr::null(), w(&p.to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) }; }
+    else {
+        let dir = own_dir(p);
+        unsafe { ShellExecuteW(0 as _, ptr::null(), w(&p.to_string_lossy()).as_ptr(), ptr::null(), dir.as_ref().map_or(ptr::null(), |d| d.as_ptr()), SW_SHOWNORMAL) };
+    }
+}
+
+/// The folder a file is started in: its own, as Explorer does. Without one a program marked "run as administrator"
+/// (games from installers often are) starts in System32, finds none of its files there and quits without a word.
+fn own_dir(p: &Path) -> Option<Vec<u16>> {
+    p.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| d.as_os_str().encode_wide().chain([0]).collect())
 }
 
 /// A shell place that is not a folder on disk (the Recycle Bin): the shell opens it, and it is no recent place.
@@ -1684,8 +1693,17 @@ mod sh {
                 } else if verb(id) == "delete" {
                     rename = Choice::Delete; // through our file operation: Ctrl+Z can bring it back
                 } else {
-                    let ci = CMINVOKECOMMANDINFO { cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32, hwnd, lpVerb: PCSTR((id - 1) as usize as *const u8), nShow: SW_SHOWNORMAL.0, ..Default::default() };
-                    cm.InvokeCommand(&ci)?;
+                    // started in the items' own folder, as Explorer does (Open, Run as administrator: see own_dir)
+                    const CMIC_MASK_UNICODE: u32 = 0x4000;
+                    let dir = paths.first().filter(|f| paths.iter().all(|p| p.parent() == f.parent())).and_then(|f| crate::own_dir(f));
+                    let cmd = (id - 1) as usize;
+                    let ci = CMINVOKECOMMANDINFOEX {
+                        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32, fMask: CMIC_MASK_UNICODE, hwnd,
+                        lpVerb: PCSTR(cmd as *const u8), lpVerbW: PCWSTR(cmd as *const u16),
+                        lpDirectoryW: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                        nShow: SW_SHOWNORMAL.0, ..Default::default()
+                    };
+                    cm.InvokeCommand(&ci as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)?;
                 }
             }
             CM2.set(None);
@@ -2716,6 +2734,14 @@ mod tests {
 
     fn r(name: &str, dir: bool, size: u64, time: u64) -> Row { Row { name: name.into(), dir, size, time, icon: -1, sub: (0, 0), depth: 0, open: false } }
     fn names(v: &[Row]) -> Vec<&str> { v.iter().map(|r| r.name.as_str()).collect() }
+
+    #[test]
+    fn a_file_is_started_in_its_own_folder() {
+        let s = |p: &str| own_dir(Path::new(p)).map(|d| String::from_utf16_lossy(&d[..d.len() - 1]));
+        assert_eq!(s(r"C:\Games\Wartales\Wartales.exe").as_deref(), Some(r"C:\Games\Wartales"));
+        assert_eq!(s(r"C:\setup.exe").as_deref(), Some(r"C:\"));
+        assert_eq!(s("Wartales.exe"), None); // no folder: the caller's, as before
+    }
 
     #[test]
     fn desktop_rows_show_file_names_without_shortcut_extensions() {
