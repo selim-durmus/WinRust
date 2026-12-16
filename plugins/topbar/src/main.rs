@@ -20,6 +20,7 @@ use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 mod clip;
 mod edit;
 mod fly;
+mod launch;
 mod quick;
 mod thumbs;
 mod winset;
@@ -2745,7 +2746,11 @@ static OPEN_WAIT: AtomicBool = AtomicBool::new(false);
 /// inherit this bar's admin rights, and an elevated app cannot receive files dragged in from normal windows (UIPI), and
 /// PrtSc / Win+Shift+S (ms-screenclip:) do not work when started elevated. With an argument and no explorer shell
 /// running, explorer.exe hands the target to its COM host and does not become a shell or raise a taskbar.
+/// A program (exe or shortcut) is started in its own folder first: see launch.rs.
 unsafe fn open_via_explorer(p: &str) {
+    if launch::start(p, false) {
+        return;
+    }
     if Command::new("explorer.exe").arg(p).spawn().is_err() {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(p).as_ptr(), null(), null(), SW_SHOWNORMAL);
     }

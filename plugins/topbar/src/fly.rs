@@ -1148,7 +1148,10 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
     match cmd {
         1 => _ = launch(i),
         2 => {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            // in the program's folder (launch.rs); what is not a program, as before
+            if !crate::launch::start(&path, true) {
+                ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            }
         }
         3 => {
             // Store app: its exe in the package folder (selected), or the folder itself when it has no exe
