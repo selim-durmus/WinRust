@@ -90,7 +90,7 @@ pub unsafe fn show(btn: i32, wins: &[HWND], anchor: RECT) {
             if DwmRegisterThumbnail(hw, w, &mut id) != 0 {
                 id = 0;
             }
-            let item = Item { w, thumb: id, icon: win_icon(w), title: title(w), card: zeroed(), pic: zeroed(), close: zeroed() };
+            let item = Item { w, thumb: id, icon: win_icon(w), title: win_title(w), card: zeroed(), pic: zeroed(), close: zeroed() };
             (item, source_size(w, id))
         })
         .collect();
@@ -148,12 +148,6 @@ unsafe fn drop_thumbs() {
             DwmUnregisterThumbnail(it.thumb);
         }
     }
-}
-
-unsafe fn title(w: HWND) -> String {
-    let mut b = [0u16; 256];
-    let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
-    String::from_utf16_lossy(&b[..n])
 }
 
 /// Size of the window's picture: what DWM reports, or for a minimized window its restored size (DWM reports the
@@ -232,7 +226,7 @@ unsafe fn tick(hw: HWND) {
     let changed = ITEMS.with_borrow_mut(|it| {
         let mut c = false;
         for i in it.iter_mut() {
-            let t = title(i.w);
+            let t = win_title(i.w);
             if t != i.title {
                 i.title = t;
                 c = true;

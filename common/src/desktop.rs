@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use windows_sys::{
     core::BOOL,
-    Win32::{Foundation::{HWND, LPARAM}, Graphics::Dwm::DwmGetWindowAttribute, UI::WindowsAndMessaging::*},
+    Win32::{Foundation::{HWND, LPARAM, RECT}, Graphics::Dwm::DwmGetWindowAttribute, UI::WindowsAndMessaging::*},
 };
 
 static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -30,11 +30,26 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
         let mut cloaked = 0u32; // DWMWA_CLOAKED: UWP ghosts that are "visible" but not on screen
         DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as _, 4);
         let tool = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0; // topbar, desktop, tray hosts
-        if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !tool && cloaked == 0 && GetWindow(h, GW_OWNER).is_null() && GetWindowTextLengthW(h) > 0 && !is_desktop(h) {
+        if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !tool && cloaked == 0 && GetWindow(h, GW_OWNER).is_null() && titled_or_app(h) && !is_desktop(h) {
             (*(lp as *mut Vec<isize>)).push(h as isize);
         }
         1
     }
+}
+
+/// Has a title, or is an app's window without one: some games (Wartales) never name theirs, and Windows' own taskbar and
+/// Alt+Tab show those too.
+pub fn titled_or_app(h: HWND) -> bool {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowTextLengthW(h) > 0 || (GetWindowRect(h, &mut r) != 0 && untitled_app(GetWindowLongW(h, GWL_EXSTYLE) as u32, IsIconic(h) != 0, r.right - r.left, r.bottom - r.top))
+    }
+}
+
+/// An untitled window counts when it asks for a taskbar button itself, or can be used like a window: not a helper of a
+/// few pixels, a click-through overlay or one that never takes the focus.
+fn untitled_app(ex: u32, minimized: bool, w: i32, h: i32) -> bool {
+    ex & WS_EX_APPWINDOW != 0 || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) == 0 && (minimized || (w >= 100 && h >= 100)))
 }
 
 /// The desktop itself (Explorer's, or the rust-explorer one, which also registers as "Progman") must never be minimized.
@@ -50,6 +65,19 @@ fn is_desktop_class(c: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn untitled_windows() {
+        assert!(untitled_app(WS_EX_APPWINDOW, false, 2560, 1440)); // Wartales
+        assert!(untitled_app(0, false, 1280, 720));
+        assert!(untitled_app(0, true, 0, 0)); // minimized: its size says nothing
+        assert!(!untitled_app(0, false, 4, 4)); // message helpers
+        assert!(!untitled_app(WS_EX_TOOLWINDOW, false, 2560, 1440));
+        assert!(!untitled_app(WS_EX_TRANSPARENT | WS_EX_LAYERED, false, 2560, 1440)); // overlays
+        assert!(!untitled_app(WS_EX_NOACTIVATE, false, 2560, 1440));
+    }
+
     #[test]
     fn desktop_classes() {
         assert!(super::is_desktop_class("Progman"));

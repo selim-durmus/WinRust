@@ -734,11 +734,7 @@ unsafe fn tip_text(h: i32) -> String {
         t if t > TAPP && t < TAPP + 100 => bar_idx().get((t - TAPP - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|i| i.tip.clone()))).unwrap_or_default(),
         i if i >= 1 => {
             let (wins, lnk) = BTNS.with_borrow(|b| b.get(i as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| wstr_of(&x.lnk))))))).unwrap_or_default();
-            let title = |w: HWND| {
-                let mut b = [0u16; 256];
-                let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
-                String::from_utf16_lossy(&b[..n])
-            };
+            let title = |w: HWND| win_title(w);
             match (wins.first(), lnk) {
                 (Some(&w), _) if wins.len() > 1 => format!("{}  (+{})", title(w), wins.len() - 1),
                 (Some(&w), _) => title(w),
@@ -841,18 +837,16 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 fill(mem, c, pal().accent, sc(12)); // accent ring around the selected window
                 fill(mem, RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) }, pal().active, sc(10));
             }
-            let ic = icon_of(w);
+            let ic = Some(icon_of(w)).filter(|i| !i.is_null()).unwrap_or_else(|| win_icon(w)); // games often set none: the exe's
             if !ic.is_null() {
                 DrawIconEx(mem, x + (cell - isz) / 2, pad + (sc(SW_CELL) - sc(6) - isz) / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
         }
         if let Some(&w) = v.get(*sel) {
-            let mut b = [0u16; 256];
-            let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
             let f = CreateFontW(-sc(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
             let of = SelectObject(mem, f);
             SetBkMode(mem, TRANSPARENT as i32);
-            text(mem, &String::from_utf16_lossy(&b[..n]), RECT { left: pad, top: pad + sc(SW_CELL) - sc(4), right: r.right - pad, bottom: pad + sc(SW_CELL) + sc(SW_TITLE) - sc(4) }, pal().text, DT_CENTER);
+            text(mem, &win_title(w), RECT { left: pad, top: pad + sc(SW_CELL) - sc(4), right: r.right - pad, bottom: pad + sc(SW_CELL) + sc(SW_TITLE) - sc(4) }, pal().text, DT_CENTER);
             SelectObject(mem, of);
             DeleteObject(f);
         }
@@ -1088,6 +1082,19 @@ unsafe fn exe_of(h: HWND) -> String {
     exe
 }
 
+/// "c:\games\wartales\wartales.exe" -> "Wartales"
+fn app_name(path: &str) -> String {
+    let stem = std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect()
+}
+
+/// A window's title, or its program's name when it has none (some games).
+unsafe fn win_title(w: HWND) -> String {
+    let mut b = [0u16; 256];
+    let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
+    if n > 0 { String::from_utf16_lossy(&b[..n]) } else { app_name(&exe_of(w)) }
+}
+
 unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
     let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
@@ -1095,7 +1102,7 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let mut cls = [0u16; 32];
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
     let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
-    if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && GetWindowTextLengthW(h) > 0 && (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) {
+    if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && winrust_common::desktop::titled_or_app(h) && (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
@@ -2797,8 +2804,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     let exe = wins.first().map(|&w| exe_of(w)).unwrap_or_default();
     let (lnk, picon) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon)))).unwrap_or_default();
     let launch = if lnk.is_empty() { exe.clone() } else { lnk.clone() };
-    let stem = std::path::Path::new(&launch).file_stem().unwrap_or_default().to_string_lossy().to_string();
-    let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
+    let name = app_name(&launch);
     let sub = match (wins.len(), pin.is_some()) {
         (0, _) => "Pinned · not running".to_string(),
         (n, true) => format!("Pinned · {}", windows_count(n)),
@@ -2808,9 +2814,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     let mut items: Vec<(fly::MItem, A)> = Vec::new();
     if wins.len() > 1 {
         for &w in wins.iter().take(6) {
-            let mut b = [0u16; 256];
-            let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
-            items.push((fly::MItem { icon: icon_of(w), ..fly::MItem::new(String::from_utf16_lossy(&b[..n])) }, A::Win(w)));
+            items.push((fly::MItem { icon: icon_of(w), ..fly::MItem::new(win_title(w)) }, A::Win(w)));
         }
     }
     if !launch.is_empty() {
@@ -3990,6 +3994,12 @@ mod tests {
         assert!(!same_install(r"c:\program files (x86)\steam\steam.exe", r"c:\program files\other\x.exe"));
         assert!(!same_install(r"c:\program files (x86)\steam\steam.exe", r"c:\program files (x86)\steamx\x.exe")); // not a prefix match on names
         assert!(!same_install(r"c:\windows\system32\cmd.exe", r"c:\windows\system32\conhost.exe")); // shared system folder
+    }
+
+    #[test]
+    fn program_name_for_an_untitled_window() {
+        assert_eq!(super::app_name(r"c:\games\wartales\wartales.exe"), "Wartales");
+        assert_eq!(super::app_name(""), "");
     }
 
     #[test]
