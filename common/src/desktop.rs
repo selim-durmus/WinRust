@@ -1,5 +1,5 @@
 //! Win+D without Explorer: minimize every app window, press again to bring the same windows back.
-//! Used by reshell (keyboard hook) and rs-shell (when it is the shell).
+//! Used by reshell (keyboard hook), rs-shell (when it is the shell) and topbar (elevated: it does the work for all three).
 use std::sync::Mutex;
 use windows_sys::{
     core::BOOL,
@@ -8,9 +8,27 @@ use windows_sys::{
 
 static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
+/// The message that asks the bar to do it ([`toggle_here`]). The bar lets it in from normal-rights programs.
+pub fn toggle_msg() -> u32 {
+    let n: Vec<u16> = "WinRustShowDesktop\0".encode_utf16().collect();
+    unsafe { RegisterWindowMessageW(n.as_ptr()) }
+}
+
+/// Win+D pressed. The bar does it when it runs: Windows refuses to let a normal-rights program minimize the windows of an
+/// elevated one (access denied; games marked "run as administrator"), and one list serves every caller. Else we do it here.
+pub fn toggle() {
+    let cls: Vec<u16> = "topbar\0".encode_utf16().collect();
+    unsafe {
+        let bar = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if bar.is_null() || PostMessageW(bar, toggle_msg(), 0, 0) == 0 {
+            toggle_here();
+        }
+    }
+}
+
 /// Anything open on screen means "minimize": after a window was brought back by hand the old list must not turn the next
 /// press into a silent "restore".
-pub fn toggle() {
+pub fn toggle_here() {
     let mut hid = HIDDEN.lock().unwrap();
     unsafe {
         let mut v: Vec<isize> = vec![];
@@ -19,7 +37,8 @@ pub fn toggle() {
             v.iter().for_each(|&h| { ShowWindow(h as HWND, SW_MINIMIZE); });
             *hid = v;
         } else {
-            hid.iter().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindow(h as HWND, SW_RESTORE); } });
+            // the list is front to back: from the back, so the window that was in front ends up there again
+            hid.iter().rev().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindow(h as HWND, SW_RESTORE); } });
             hid.clear();
         }
     }

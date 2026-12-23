@@ -115,6 +115,7 @@ static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab switcher open 
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static DESK_HIDE: AtomicBool = AtomicBool::new(false); // the desktop in front and the pointer away from the bar for 2 s
 static WIN_ALONE: AtomicBool = AtomicBool::new(false);
+static WIN_D: AtomicBool = AtomicBool::new(false); // Win+D is held down (the hook took the D)
 static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook thread
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
@@ -232,6 +233,7 @@ thread_local! {
     static TICK: Cell<u32> = const { Cell::new(0) };
     static EP: RefCell<Option<IAudioEndpointVolume>> = const { RefCell::new(None) };
     static TB_MSG: Cell<u32> = const { Cell::new(0) }; // "TaskbarCreated"
+    static DESK_MSG: Cell<u32> = const { Cell::new(0) }; // Win+D, from our hook, reshell or rs-shell
     static SH_MSG: Cell<u32> = const { Cell::new(0) }; // "SHELLHOOK": window events for the shell (we are the shell hook window without explorer)
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) }; // explorer's taskbar we registered with
     static APP_FG: Cell<HWND> = const { Cell::new(null_mut()) }; // last foreground window that is not ours: the language button acts on it
@@ -2110,6 +2112,20 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 return 1;
             }
+            // Win+D: reshell's hook has it, but Windows does not call a normal-rights hook while an elevated window (a game
+            // marked "run as administrator") is in front; ours it does
+            if !EXPLORER_UP.load(Relaxed) && k.vkCode == b'D' as u32 && (WIN_D.load(Relaxed) || held(VK_LWIN) || held(VK_RWIN)) {
+                if !down0 {
+                    WIN_D.store(false, Relaxed);
+                } else if !WIN_D.swap(true, Relaxed) {
+                    // (once per press, not on the key's auto-repeat)
+                    WIN_ALONE.store(false, Relaxed);
+                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start on the release
+                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    PostMessageW(BAR.load(Relaxed) as HWND, winrust_common::desktop::toggle_msg(), 0, 0);
+                }
+                return 1;
+            }
             if snip_key || win_shift_s {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
@@ -3494,6 +3510,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         return 0;
     }
+    if msg != 0 && msg == DESK_MSG.get() {
+        thread::spawn(winrust_common::desktop::toggle_here); // a hung app must not hold up the bar
+        return 0;
+    }
     if msg != 0 && msg == TB_MSG.get() {
         // also our own announce(): act only when explorer's taskbar is a new window (explorer restarted / came back)
         let t = tray()[0];
@@ -3794,6 +3814,7 @@ fn main() {
         gin.GdiplusVersion = 1;
         GdiplusStartup(&mut gtok, &gin, null_mut()); // anti-aliased shapes; fill() falls back to GDI if this failed
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+        DESK_MSG.set(winrust_common::desktop::toggle_msg());
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
         SetProcessDPIAware();
         let dc = GetDC(null_mut());
@@ -3815,6 +3836,7 @@ fn main() {
         // The bar may run elevated while apps and explorer do not; UIPI would drop their messages to us (icon data, appbar callbacks).
         ChangeWindowMessageFilterEx(HOST.get(), WM_COPYDATA, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
+        ChangeWindowMessageFilterEx(hwnd, DESK_MSG.get(), MSGFLT_ALLOW, null_mut()); // reshell and rs-shell run unelevated
         ChangeWindowMessageFilterEx(hwnd, TB_MSG.get(), MSGFLT_ALLOW, null_mut()); // explorer restarted (it runs unelevated)
         // files dragged from a normal-rights app onto the (elevated) bar: Start button = add to Start, elsewhere = pin
         DragAcceptFiles(hwnd, 1);
